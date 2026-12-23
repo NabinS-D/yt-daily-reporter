@@ -619,14 +619,14 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     repack_log = Path(__file__).parent / "logs" / "repackage_log.jsonl"
     if repack_log.exists():
         recent_repacks = []
-        cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+        cutoff_24h = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
         for line in repack_log.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-                ts = datetime.fromisoformat(rec.get("timestamp_utc", "").replace("Z", "+00:00"))
+                ts = dt.datetime.fromisoformat(rec.get("timestamp_utc", "").replace("Z", "+00:00"))
                 if ts >= cutoff_24h:
                     recent_repacks.append(rec)
             except Exception:
