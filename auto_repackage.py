@@ -39,6 +39,9 @@ from googleapiclient.errors import HttpError
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
 
 MIN_AGE_HOURS = float(os.environ.get("MIN_AGE_HOURS", "48") or "48")
 MAX_AGE_DAYS = float(os.environ.get("MAX_AGE_DAYS", "21") or "21")
@@ -188,51 +191,83 @@ def log_repackage(record: dict) -> None:
         writer.writerow({k: record.get(k, "") for k in REPACKAGE_FIELDS})
 
 
+def _call_mistral_json(prompt: str, model: str) -> dict:
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.75,
+        "max_tokens": 1400,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        "https://api.mistral.ai/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {MISTRAL_KEY}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        out = json.loads(resp.read().decode("utf-8"))
+    raw = (out["choices"][0]["message"].get("content") or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+    return json.loads(raw)
+
+
 def _call_gemini_json(prompt: str) -> dict:
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_API_KEY not set")
-    models = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models.append(GEMINI_FALLBACK_MODEL)
+    providers: list[tuple[str, str]] = []
+    if GEMINI_KEY:
+        providers.append(("gemini", GEMINI_MODEL))
+        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+            providers.append(("gemini", GEMINI_FALLBACK_MODEL))
+    if MISTRAL_KEY:
+        providers.append(("mistral", MISTRAL_MODEL))
+        if MISTRAL_FALLBACK_MODEL and MISTRAL_FALLBACK_MODEL != MISTRAL_MODEL:
+            providers.append(("mistral", MISTRAL_FALLBACK_MODEL))
+    if not providers:
+        raise RuntimeError("Neither GEMINI_API_KEY nor MISTRAL_API_KEY is set")
 
     last_err = "unknown"
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_KEY)}"
-        body = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.75,
-                "maxOutputTokens": 2400,
-                "responseMimeType": "application/json",
-            },
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+    for provider, model in providers:
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    out = json.loads(resp.read().decode("utf-8"))
-                parts = out["candidates"][0]["content"]["parts"]
-                raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-                return json.loads(raw)
+                if provider == "gemini":
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(GEMINI_KEY)}"
+                    body = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": 0.75,
+                            "maxOutputTokens": 2400,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        out = json.loads(resp.read().decode("utf-8"))
+                    parts = out["candidates"][0]["content"]["parts"]
+                    raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+                    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+                    return json.loads(raw)
+                return _call_mistral_json(prompt, model)
             except urllib.error.HTTPError as e:
-                last_err = f"{model} HTTP {e.code}"
+                last_err = f"{provider}/{model} HTTP {e.code}"
                 if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                     time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
                     continue
                 break
             except Exception as e:
-                last_err = f"{model}: {e}"
+                last_err = f"{provider}/{model}: {e}"
                 if attempt < 2:
                     time.sleep(1.5)
                     continue
                 break
-    raise RuntimeError(f"Gemini JSON generation failed: {last_err}")
+    raise RuntimeError(f"All LLM providers failed JSON generation: {last_err}")
 
 
 def _clean_tags(raw_tags: list, channel_name: str, is_short: bool) -> list[str]:

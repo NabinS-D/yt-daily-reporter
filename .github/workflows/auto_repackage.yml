@@ -39,6 +39,7 @@ jobs:
           YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
           YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
