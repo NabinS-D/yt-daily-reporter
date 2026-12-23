@@ -514,17 +514,17 @@ def fetch_channel_data(
 def render_retention_bars(buckets: List[int]) -> str:
     cells = []
     for i, pct in enumerate(buckets):
-        bar_h = max(3, int(round(pct * 0.34)))
+        bar_h = max(4, int(round(pct * 0.38)))
         color = "#16a34a" if pct >= 70 else ("#f59e0b" if pct >= 45 else "#dc2626")
         cells.append(
             f'<td style="vertical-align:bottom;text-align:center;padding:0 2px;width:10%;">'
             f'<div style="height:{bar_h}px;background:{color};border-radius:3px 3px 0 0;margin:0 auto;"></div>'
-            f'<div style="font-size:9px;color:#64748b;margin-top:2px;">{(i+1)*10}%</div>'
+            f'<div style="font-size:9px;color:#64748b;margin-top:3px;line-height:1;">{(i+1)*10}%</div>'
             f'</td>'
         )
     return (
         '<table role="presentation" cellpadding="0" cellspacing="0" '
-        'style="width:100%;max-width:340px;margin:8px 0 4px 0;border-collapse:collapse;">'
+        'style="width:100%;max-width:420px;margin:10px 0 2px 0;border-collapse:collapse;">'
         '<tr>' + "".join(cells) + '</tr></table>'
     )
 
@@ -564,9 +564,9 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             if ret and (ret.get("trim_zone") or (ret.get("worst_drop_pts", 0) >= 18)):
                 trim_alerts.append((rep["channel"], v))
 
-    # Enrich top 4 stalled videos with 2 ready-to-paste Gemini title rewrites (if key present)
+    # Enrich all 6 displayed stalled videos with 2 ready-to-paste Gemini title rewrites
     stalled_alerts.sort(key=lambda pair: pair[1]["views"])
-    for ch_name, sv in stalled_alerts[:4]:
+    for ch_name, sv in stalled_alerts[:6]:
         sv["suggested_titles"] = suggest_stalled_titles(ch_name, sv["title"], sv.get("description", ""))
 
     delta_badge = f" ({fmt_delta(total_delta)})" if total_delta else ""
@@ -582,8 +582,8 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         f"{total_views:,}v{delta_badge} • {cmt_count} new cmt{alert_suffix}"
     )
 
-    # Queue Runway strip
-    queue_cells = []
+    # 1. Queue Runway strip (4-col on desktop, 2x2 grid on mobile)
+    queue_cards = []
     for rep in reports:
         if rep["status"] != "ok":
             continue
@@ -597,83 +597,92 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         else:
             bg, border, badge_col, status_txt = "#f0fdf4", "#bbf7d0", "#15803d", f"{r_days:.1f}d runway"
         sub_line = f'Until {q["last_npt"]}' if q.get("last_npt") else "0 scheduled"
-        queue_cells.append(
-            f'<td style="width:25%;padding:8px 8px;background:{bg};border:1px solid {border};border-radius:8px;vertical-align:top;text-align:center;">'
-            f'<div style="font-size:11px;font-weight:700;color:#0f172a;">{html.escape(rep["channel"])}</div>'
-            f'<div style="font-size:15px;font-weight:800;color:{badge_col};margin-top:3px;">{cnt} queued</div>'
-            f'<div style="font-size:10px;font-weight:700;color:{badge_col};margin-top:2px;">{status_txt}</div>'
+        queue_cards.append(
+            f'<td class="grid-2-mobile" style="width:25%;padding:4px;vertical-align:top;">'
+            f'<div style="background:{bg};border:1px solid {border};border-radius:10px;padding:10px 8px;text-align:center;">'
+            f'<div style="font-size:11px;font-weight:700;color:#0f172a;line-height:1.3;">{html.escape(rep["channel"])}</div>'
+            f'<div style="font-size:16px;font-weight:800;color:{badge_col};margin-top:4px;line-height:1.2;">{cnt} queued</div>'
+            f'<div style="font-size:10px;font-weight:700;color:{badge_col};margin-top:3px;letter-spacing:0.02em;">{status_txt}</div>'
             f'<div style="font-size:10px;color:#64748b;margin-top:2px;">{html.escape(sub_line)}</div>'
-            f'</td>'
+            f'</div></td>'
         )
     queue_html = (
-        '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:16px;">'
-        '<div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">📅 Upload Queue Runway</div>'
-        '<table role="presentation" style="width:100%;border-collapse:separate;border-spacing:6px 0;"><tr>'
-        + "".join(queue_cells)
+        '<div class="card-pad" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 14px 10px 14px;margin-bottom:16px;">'
+        '<div style="font-size:13px;font-weight:800;color:#0f172a;margin-bottom:8px;padding-left:4px;">📅 Upload Queue Runway</div>'
+        '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;"><tr>'
+        + "".join(queue_cards)
         + '</tr></table></div>'
     )
 
-    # 48h Stalled-Video Radar
+    # 2. 48h Stalled-Video Radar (Gmail-safe 2-col table header so button aligns right)
     if stalled_alerts:
         stalled_rows = []
-        for ch_name, sv in stalled_alerts[:6]:
-            apv_bit = f' • APV <b>{sv["apv_pct"]}%</b>' if sv.get("apv_pct") is not None else ""
+        for idx, (ch_name, sv) in enumerate(stalled_alerts[:6]):
+            apv_bit = f' &bull; APV <b>{sv["apv_pct"]}%</b>' if sv.get("apv_pct") is not None else ""
             ideas_html = ""
             if sv.get("suggested_titles"):
                 idea_lis = "".join(
-                    f'<li style="margin:2px 0;color:#0f172a;">{html.escape(t)}</li>'
+                    f'<li style="margin:4px 0;color:#0f172a;line-height:1.4;">{html.escape(t)}</li>'
                     for t in sv["suggested_titles"]
                 )
                 ideas_html = (
-                    '<div style="margin-top:6px;padding:6px 10px;background:#fff7ed;border-radius:6px;font-size:12px;">'
-                    '<div style="font-size:10px;font-weight:700;color:#c2410c;text-transform:uppercase;">Title Rewrite Ideas</div>'
-                    f'<ul style="margin:3px 0 0 16px;padding:0;">{idea_lis}</ul></div>'
+                    '<div style="margin-top:8px;padding:8px 12px;background:#fff7ed;border-left:3px solid #f97316;border-radius:6px;font-size:12px;">'
+                    '<div style="font-size:10px;font-weight:800;color:#c2410c;letter-spacing:0.04em;text-transform:uppercase;margin-bottom:3px;">Title Rewrite Ideas</div>'
+                    f'<ul style="margin:0 0 0 16px;padding:0;">{idea_lis}</ul></div>'
                 )
+            border_top = 'border-top:1px solid #fee2e2;' if idx > 0 else ''
             stalled_rows.append(
-                '<tr><td style="padding:10px 12px;border-bottom:1px solid #fecaca;font-size:13px;">'
-                f'<div style="display:flex;justify-content:space-between;align-items:center;">'
-                f'<div><b>{html.escape(ch_name)}</b> <span style="color:#64748b;font-size:11px;">• {sv["age_days"]}d old • <b>{sv["views"]:,}v</b>{apv_bit}</span></div>'
-                f'<div><a href="{sv["studio_url"]}" style="background:#dc2626;color:#ffffff;padding:3px 8px;border-radius:5px;font-size:11px;font-weight:700;text-decoration:none;">Edit in Studio</a></div>'
-                '</div>'
-                f'<div style="margin-top:4px;"><a href="{sv["url"]}" style="color:#0f172a;font-weight:600;text-decoration:none;">{html.escape(sv["title"])}</a></div>'
+                f'<tr><td style="padding:12px 14px;{border_top}font-size:13px;">'
+                '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;"><tr>'
+                f'<td style="vertical-align:middle;text-align:left;padding-right:8px;">'
+                f'<span style="font-size:12px;font-weight:800;color:#0f172a;">{html.escape(ch_name)}</span>'
+                f'<span style="color:#64748b;font-size:11px;"> &bull; {sv["age_days"]}d old &bull; <b style="color:#b91c1c;">{sv["views"]:,}v</b>{apv_bit}</span>'
+                '</td>'
+                f'<td style="vertical-align:middle;text-align:right;white-space:nowrap;">'
+                f'<a href="{sv["studio_url"]}" style="display:inline-block;background:#dc2626;color:#ffffff;padding:5px 10px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;white-space:nowrap;">Edit in Studio</a>'
+                '</td>'
+                '</tr></table>'
+                f'<div style="margin-top:6px;font-size:14px;line-height:1.4;"><a href="{sv["url"]}" style="color:#0f172a;font-weight:700;text-decoration:none;">{html.escape(sv["title"])}</a></div>'
                 + ideas_html
                 + '</td></tr>'
             )
         stalled_html = (
-            '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:14px 16px;margin-bottom:16px;">'
-            f'<div style="font-size:13px;font-weight:700;color:#b91c1c;margin-bottom:6px;">🚨 48h Stalled-Video Radar ({len(stalled_alerts)} under {STALLED_VIEWS_THRESHOLD}v or &lt;45% APV)</div>'
-            '<table role="presentation" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;">'
+            '<div class="card-pad" style="background:#fef2f2;border:1px solid #fecaca;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
+            f'<div style="font-size:13px;font-weight:800;color:#b91c1c;margin-bottom:8px;">🚨 48h Stalled-Video Radar ({len(stalled_alerts)} under {STALLED_VIEWS_THRESHOLD}v or &lt;45% APV)</div>'
+            '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #fee2e2;">'
             + "".join(stalled_rows)
             + '</table></div>'
         )
     else:
         stalled_html = (
-            '<div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:#15803d;">'
+            '<div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:13px;color:#15803d;">'
             '✅ <b>No stalled videos</b> in the 48h–14d window across all 4 channels.</div>'
         )
 
+    # 3. New Viewer Comments
     if all_new_comments:
         rows = [
-            f'<tr><td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-size:13px;">'
+            f'<tr><td style="padding:11px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;line-height:1.45;">'
             f'<div style="color:#0f172a;"><b>{html.escape(c["author"])}</b> '
-            f'<span style="color:#64748b;font-size:11px;">on {html.escape(ch_name)} • '
+            f'<span style="color:#64748b;font-size:11px;">on {html.escape(ch_name)} &bull; '
             f'<a href="{v["url"]}" style="color:#2563eb;text-decoration:none;">{html.escape(v["title"][:45])}</a></span></div>'
             f'<div style="margin-top:4px;color:#334155;">{html.escape(c["text"])}</div>'
             f'</td></tr>'
             for ch_name, v, c in all_new_comments[:12]
         ]
         comments_html = (
-            '<div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:14px 16px;margin-bottom:16px;">'
-            f'<div style="font-size:13px;font-weight:700;color:#1d4ed8;margin-bottom:6px;">💬 New Viewer Comments ({cmt_count})</div>'
-            '<table role="presentation" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;">'
+            '<div class="card-pad" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
+            f'<div style="font-size:13px;font-weight:800;color:#1d4ed8;margin-bottom:8px;">💬 New Viewer Comments ({cmt_count})</div>'
+            '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;">'
             + "".join(rows) + '</table></div>'
         )
     else:
         comments_html = (
-            '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:#475569;">'
+            '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:13px;color:#475569;">'
             '💬 <b>No new viewer comments</b> since the last check.</div>'
         )
 
+    # 4. Drop-Off & Trim Watchlist
     trim_html = ""
     if trim_alerts:
         items = []
@@ -685,15 +694,16 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             else:
                 note = f'Steepest drop: <b>{ret["worst_drop_label"]}</b> (-{ret["worst_drop_pts"]} pts) — strengthen visual/hook beat there.'
             items.append(
-                f'<li style="margin:6px 0;font-size:13px;color:#334155;">'
-                f'<b>{html.escape(ch_name)}</b> — <a href="{v["url"]}" style="color:#b45309;text-decoration:none;font-weight:600;">{html.escape(v["title"][:42])}</a>: {note}</li>'
+                f'<li style="margin:6px 0;font-size:13px;color:#334155;line-height:1.45;">'
+                f'<b>{html.escape(ch_name)}</b> — <a href="{v["url"]}" style="color:#b45309;text-decoration:none;font-weight:700;">{html.escape(v["title"][:44])}</a>: {note}</li>'
             )
         trim_html = (
-            '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:14px 16px;margin-bottom:20px;">'
-            '<div style="font-size:13px;font-weight:700;color:#b45309;margin-bottom:4px;">✂️ Drop-Off & Trim Watchlist</div>'
+            '<div class="card-pad" style="background:#fffbeb;border:1px solid #fde68a;border-radius:12px;padding:14px 16px;margin-bottom:18px;">'
+            '<div style="font-size:13px;font-weight:800;color:#b45309;margin-bottom:6px;">✂️ Drop-Off &amp; Trim Watchlist</div>'
             '<ul style="margin:4px 0 0 18px;padding:0;">' + "".join(items) + '</ul></div>'
         )
 
+    # 5. Per-channel video cards (6-col KPI strip -> 3x2 grid on mobile)
     channel_blocks = []
     for rep in reports:
         if rep["status"] != "ok":
@@ -706,16 +716,16 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         video_cards = []
         for v in rep["videos"]:
             delta_html = (
-                f'<span style="color:#16a34a;font-size:11px;font-weight:600;"> ({fmt_delta(v["views_delta"])})</span>'
+                f'<span style="color:#16a34a;font-size:11px;font-weight:700;"> ({fmt_delta(v["views_delta"])})</span>'
                 if v["views_delta"] and v["views_delta"] > 0
                 else ""
             )
             status_badge = (
-                '<span style="background:#dcfce7;color:#15803d;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;">OK</span>'
+                '<span style="display:inline-block;background:#dcfce7;color:#15803d;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;">OK</span>'
                 if v["analytics_ready"]
-                else '<span style="background:#f1f5f9;color:#64748b;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;">LAG 24-48H</span>'
+                else '<span style="display:inline-block;background:#f1f5f9;color:#64748b;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;">LAG 24-48H</span>'
             )
-            fmt_badge = f'<span style="background:#e2e8f0;color:#334155;padding:2px 6px;border-radius:4px;font-size:10px;">{v["format"]} • {fmt_sec(v["duration_sec"])}</span>'
+            fmt_badge = f'<span style="display:inline-block;background:#e2e8f0;color:#334155;padding:2px 7px;border-radius:5px;font-size:10px;font-weight:600;margin-left:4px;">{v["format"]} &bull; {fmt_sec(v["duration_sec"])}</span>'
 
             if v["analytics_ready"]:
                 avd_val = fmt_sec(v["avd_sec"])
@@ -728,20 +738,26 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
                 avd_val = apv_val = watch_val = shares_val = subs_val = "—"
                 apv_color = "#64748b"
 
+            kpi_items = [
+                ("VIEWS", f'{v["views"]:,}{delta_html}', "#0f172a"),
+                ("AVD", avd_val, "#0f172a"),
+                ("APV%", apv_val, apv_color),
+                ("WATCH", watch_val, "#0f172a"),
+                ("LIKES / CMT", f'{v["likes"]} / {v["comments"]}', "#0f172a"),
+                ("SUBS / SHR", f'{subs_val} &bull; {shares_val}', "#0f172a"),
+            ]
+            kpi_cells = "".join(
+                f'<td class="grid-3-mobile" style="width:16.66%;padding:3px;vertical-align:top;">'
+                f'<div style="background:#f8fafc;border:1px solid #f1f5f9;border-radius:7px;padding:6px 4px;text-align:center;">'
+                f'<div style="font-size:9px;font-weight:700;color:#64748b;letter-spacing:0.03em;">{lbl}</div>'
+                f'<div style="font-size:13px;font-weight:800;color:{col};margin-top:2px;white-space:nowrap;">{val}</div>'
+                f'</div></td>'
+                for lbl, val, col in kpi_items
+            )
             kpi_row = (
-                '<table role="presentation" style="width:100%;border-collapse:collapse;margin:8px 0;"><tr>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">VIEWS</div><div style="font-size:14px;font-weight:700;color:#0f172a;">{v["views"]:,}{delta_html}</div></td>'
-                '<td style="width:4px;"></td>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">AVD</div><div style="font-size:14px;font-weight:700;color:#0f172a;">{avd_val}</div></td>'
-                '<td style="width:4px;"></td>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">APV%</div><div style="font-size:14px;font-weight:700;color:{apv_color};">{apv_val}</div></td>'
-                '<td style="width:4px;"></td>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">WATCH</div><div style="font-size:14px;font-weight:700;color:#0f172a;">{watch_val}</div></td>'
-                '<td style="width:4px;"></td>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">LIKES / CMT</div><div style="font-size:13px;font-weight:700;color:#0f172a;">{v["likes"]} / {v["comments"]}</div></td>'
-                '<td style="width:4px;"></td>'
-                f'<td style="padding:4px 6px;background:#f8fafc;border-radius:6px;text-align:center;"><div style="font-size:10px;color:#64748b;">SUBS / SHR</div><div style="font-size:13px;font-weight:700;color:#0f172a;">{subs_val} • {shares_val}</div></td>'
-                '</tr></table>'
+                '<table role="presentation" cellpadding="0" cellspacing="0" '
+                'style="width:100%;border-collapse:collapse;margin:8px 0 4px 0;"><tr>'
+                + kpi_cells + '</tr></table>'
             )
 
             ret_block = ""
@@ -750,10 +766,10 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
                 trim_line = ""
                 if ret.get("trim_zone"):
                     tz = ret["trim_zone"]
-                    trim_line = f' • <span style="color:#b45309;"><b>Trim zone:</b> {tz["label"]} (rel {tz["avg_rrp"]}×)</span>'
+                    trim_line = f' &bull; <span style="color:#b45309;"><b>Trim zone:</b> {tz["label"]} (rel {tz["avg_rrp"]}×)</span>'
                 ret_block = (
-                    '<div style="margin-top:6px;padding:8px 10px;background:#fcfcfd;border:1px solid #e2e8f0;border-radius:8px;">'
-                    f'<div style="font-size:11px;color:#334155;"><b>Retention curve</b> • Hook (10%): <b>{ret["hook_pct"]}%</b> • '
+                    '<div style="margin-top:8px;padding:10px 12px;background:#fcfcfd;border:1px solid #e2e8f0;border-radius:8px;">'
+                    f'<div style="font-size:11px;color:#334155;line-height:1.45;"><b>Retention curve</b> &bull; Hook (10%): <b>{ret["hook_pct"]}%</b> &bull; '
                     f'Steepest drop: <b>{ret["worst_drop_label"]}</b> (-{ret["worst_drop_pts"]} pts){trim_line}</div>'
                     + render_retention_bars(ret["buckets"])
                     + '</div>'
@@ -762,56 +778,75 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             country_block = ""
             if v.get("countries"):
                 pills = [
-                    f'<span style="display:inline-block;background:#f1f5f9;border-radius:999px;padding:2px 8px;margin:2px 4px 2px 0;font-size:11px;color:#334155;">'
+                    f'<span style="display:inline-block;background:#f1f5f9;border-radius:999px;padding:3px 9px;margin:3px 4px 2px 0;font-size:11px;color:#334155;">'
                     f'{country_flag(c["code"])} {c["code"]} <b>{c["pct"]}%</b></span>'
                     for c in v["countries"]
                 ]
-                country_block = f'<div style="margin-top:6px;font-size:11px;color:#64748b;">Audience: {"".join(pills)}</div>'
+                country_block = f'<div style="margin-top:7px;font-size:11px;color:#64748b;">Audience: {"".join(pills)}</div>'
 
             video_cards.append(
-                '<div style="border-top:1px solid #e2e8f0;padding:12px 0;">'
-                f'<div style="margin-bottom:4px;">{status_badge} {fmt_badge} <span style="font-size:11px;color:#64748b;margin-left:4px;">{v["published_at"][:10]}</span></div>'
-                f'<div style="font-size:14px;font-weight:700;margin-bottom:4px;"><a href="{v["url"]}" style="color:#0f172a;text-decoration:none;">{html.escape(v["title"])}</a></div>'
+                '<div style="border-top:1px solid #e2e8f0;padding:14px 0;">'
+                f'<div style="margin-bottom:5px;">{status_badge}{fmt_badge}<span style="font-size:11px;color:#64748b;margin-left:6px;">{v["published_at"][:10]}</span></div>'
+                f'<div style="font-size:15px;font-weight:700;line-height:1.35;margin-bottom:4px;"><a href="{v["url"]}" style="color:#0f172a;text-decoration:none;">{html.escape(v["title"])}</a></div>'
                 + kpi_row + ret_block + country_block + '</div>'
             )
 
         channel_blocks.append(
-            '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:18px;">'
-            f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">'
-            f'<div style="font-size:16px;font-weight:800;color:#0f172a;">{html.escape(rep["channel"])}</div>'
-            f'<div style="font-size:12px;color:#64748b;">{rep["subs"]:,} subscribers</div>'
-            '</div>' + "".join(video_cards) + '</div>'
+            '<div class="card-pad" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:18px;">'
+            '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:6px;"><tr>'
+            f'<td style="text-align:left;vertical-align:baseline;"><div style="font-size:16px;font-weight:800;color:#0f172a;">{html.escape(rep["channel"])}</div></td>'
+            f'<td style="text-align:right;vertical-align:baseline;white-space:nowrap;"><div style="font-size:12px;font-weight:600;color:#64748b;">{rep["subs"]:,} subscribers</div></td>'
+            '</tr></table>'
+            + "".join(video_cards) + '</div>'
         )
+
+    hero_kpis = [
+        ("TOTAL VIEWS", f'{total_views:,}{f" <span style=font-size:11px;color:#4ade80;>{fmt_delta(total_delta)}</span>" if total_delta else ""}', "#ffffff"),
+        ("WATCH TIME", f"{total_watch:.1f}m", "#ffffff"),
+        ("NET SUBS", f"{total_subs_net:+d}", "#ffffff"),
+        ("NEW COMMENTS", str(cmt_count), "#93c5fd" if cmt_count else "#e2e8f0"),
+    ]
+    hero_kpi_cells = "".join(
+        f'<td class="grid-2-mobile" style="width:25%;padding:4px;vertical-align:top;">'
+        f'<div style="background:rgba(255,255,255,0.09);border-radius:8px;padding:10px 8px;text-align:center;">'
+        f'<div style="font-size:10px;font-weight:700;color:#94a3b8;letter-spacing:0.04em;">{lbl}</div>'
+        f'<div style="font-size:18px;font-weight:800;color:{col};margin-top:3px;">{val}</div>'
+        f'</div></td>'
+        for lbl, val, col in hero_kpis
+    )
 
     doc = f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>YouTube Daily Report</title></head>
-<body style="margin:0;padding:16px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>YouTube Daily Report</title>
+  <style>
+    @media only screen and (max-width: 600px) {{
+      .outer-wrap {{ padding: 8px !important; }}
+      .hero-pad {{ padding: 16px 14px !important; }}
+      .card-pad {{ padding: 12px !important; }}
+      .grid-2-mobile {{
+        display: inline-block !important;
+        width: 50% !important;
+        box-sizing: border-box !important;
+      }}
+      .grid-3-mobile {{
+        display: inline-block !important;
+        width: 33.33% !important;
+        box-sizing: border-box !important;
+      }}
+    }}
+  </style>
+</head>
+<body class="outer-wrap" style="margin:0;padding:16px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;-webkit-text-size-adjust:100%;">
   <div style="max-width:740px;margin:0 auto;">
-    <div style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);color:#ffffff;border-radius:14px;padding:22px 24px;margin-bottom:16px;">
-      <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">Daily YouTube Performance Brief</div>
-      <div style="font-size:22px;font-weight:800;margin-top:2px;">All 4 Active Channels</div>
-      <div style="font-size:12px;color:#cbd5e1;margin-top:2px;">{date_label} • Analytics window: last {days} days</div>
-      <table role="presentation" style="width:100%;border-collapse:collapse;margin-top:14px;"><tr>
-        <td style="padding:8px 10px;background:rgba(255,255,255,0.08);border-radius:8px;text-align:center;">
-          <div style="font-size:10px;color:#94a3b8;">TOTAL VIEWS</div>
-          <div style="font-size:18px;font-weight:800;">{total_views:,}{f' <span style="font-size:11px;color:#4ade80;">{fmt_delta(total_delta)}</span>' if total_delta else ''}</div>
-        </td>
-        <td style="width:8px;"></td>
-        <td style="padding:8px 10px;background:rgba(255,255,255,0.08);border-radius:8px;text-align:center;">
-          <div style="font-size:10px;color:#94a3b8;">WATCH TIME</div>
-          <div style="font-size:18px;font-weight:800;">{total_watch:.1f}m</div>
-        </td>
-        <td style="width:8px;"></td>
-        <td style="padding:8px 10px;background:rgba(255,255,255,0.08);border-radius:8px;text-align:center;">
-          <div style="font-size:10px;color:#94a3b8;">NET SUBS</div>
-          <div style="font-size:18px;font-weight:800;">{total_subs_net:+d}</div>
-        </td>
-        <td style="width:8px;"></td>
-        <td style="padding:8px 10px;background:rgba(255,255,255,0.08);border-radius:8px;text-align:center;">
-          <div style="font-size:10px;color:#94a3b8;">NEW COMMENTS</div>
-          <div style="font-size:18px;font-weight:800;color:{'#93c5fd' if cmt_count else '#e2e8f0'};">{cmt_count}</div>
-        </td>
+    <div class="hero-pad" style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);background-color:#0f172a;color:#ffffff;border-radius:14px;padding:22px 20px;margin-bottom:16px;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">Daily YouTube Performance Brief</div>
+      <div style="font-size:22px;font-weight:800;margin-top:3px;line-height:1.2;">All 4 Active Channels</div>
+      <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">{date_label} &bull; Last {days} days</div>
+      <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-top:12px;"><tr>
+        {hero_kpi_cells}
       </tr></table>
     </div>
     {queue_html}
@@ -819,8 +854,8 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     {comments_html}
     {trim_html}
     {''.join(channel_blocks)}
-    <div style="text-align:center;font-size:11px;color:#64748b;padding:8px 0 18px 0;">
-      Retention colors: <span style="color:#16a34a;">■ ≥70%</span> &nbsp; <span style="color:#f59e0b;">■ 45–69%</span> &nbsp; <span style="color:#dc2626;">■ &lt;45%</span> &nbsp;•&nbsp; Automated via GitHub Actions
+    <div style="text-align:center;font-size:11px;color:#64748b;padding:8px 0 18px 0;line-height:1.6;">
+      Retention: <span style="color:#16a34a;">&#9632; &ge;70%</span> &nbsp; <span style="color:#f59e0b;">&#9632; 45&ndash;69%</span> &nbsp; <span style="color:#dc2626;">&#9632; &lt;45%</span> &nbsp;&bull;&nbsp; Automated via GitHub Actions
     </div>
   </div>
 </body>
