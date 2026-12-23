@@ -2,6 +2,5 @@
 email_config.json
 *.html
 __pycache__/
-logs/
 state/
 .DS_Store

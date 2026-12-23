@@ -614,6 +614,51 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         + '</tr></table></div>'
     )
 
+    # 1b. Auto-Repackaged Today (reads logs/repackage_log.jsonl from last 24h)
+    repackaged_html = ""
+    repack_log = Path(__file__).parent / "logs" / "repackage_log.jsonl"
+    if repack_log.exists():
+        recent_repacks = []
+        cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+        for line in repack_log.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                ts = datetime.fromisoformat(rec.get("timestamp_utc", "").replace("Z", "+00:00"))
+                if ts >= cutoff_24h:
+                    recent_repacks.append(rec)
+            except Exception:
+                continue
+        if recent_repacks:
+            rp_rows = []
+            for idx, r in enumerate(recent_repacks[-8:]):
+                border_top = 'border-top:1px solid #dcfce7;' if idx > 0 else ''
+                studio_url = f'https://studio.youtube.com/video/{r["video_id"]}/edit'
+                tag_count = len([x for x in (r.get("new_tags") or "").split("|") if x.strip()])
+                rp_rows.append(
+                    f'<tr><td style="padding:12px 14px;{border_top}font-size:13px;">'
+                    '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;"><tr>'
+                    '<td style="vertical-align:middle;text-align:left;padding-right:8px;">'
+                    f'<span style="font-size:12px;font-weight:800;color:#0f172a;">{html.escape(r.get("channel", ""))}</span>'
+                    f'<span style="color:#64748b;font-size:11px;"> &bull; {r.get("views_before", 0)}v before &bull; {tag_count} tags updated</span>'
+                    '</td>'
+                    '<td style="vertical-align:middle;text-align:right;white-space:nowrap;">'
+                    f'<a href="{studio_url}" style="display:inline-block;background:#16a34a;color:#ffffff;padding:5px 10px;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;white-space:nowrap;">View in Studio</a>'
+                    '</td></tr></table>'
+                    f'<div style="margin-top:6px;font-size:12px;color:#64748b;text-decoration:line-through;line-height:1.35;">{html.escape(r.get("old_title", ""))}</div>'
+                    f'<div style="margin-top:3px;font-size:14px;font-weight:700;color:#14532d;line-height:1.4;">→ {html.escape(r.get("new_title", ""))}</div>'
+                    '</td></tr>'
+                )
+            repackaged_html = (
+                '<div class="card-pad" style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
+                f'<div style="font-size:13px;font-weight:800;color:#15803d;margin-bottom:8px;">⚡ Auto-Repackaged Today ({len(recent_repacks)} live title + desc + tags upgrades)</div>'
+                '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #dcfce7;">'
+                + "".join(rp_rows)
+                + '</table></div>'
+            )
+
     # 2. 48h Stalled-Video Radar (Gmail-safe 2-col table header so button aligns right)
     if stalled_alerts:
         stalled_rows = []
@@ -850,6 +895,7 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
       </tr></table>
     </div>
     {queue_html}
+    {repackaged_html}
     {stalled_html}
     {comments_html}
     {trim_html}
