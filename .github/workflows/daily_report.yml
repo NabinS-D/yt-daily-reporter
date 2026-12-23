@@ -1,0 +1,53 @@
+name: YouTube Daily Analytics Report
+
+on:
+  schedule:
+    # 03:30 UTC == 09:15 AM NPT (UTC+05:45)
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore previous run state (deltas & seen comments)
+        uses: actions/cache/restore@v4
+        with:
+          path: state/yt_daily_report_state.json
+          key: yt-report-state-${{ github.run_id }}
+          restore-keys: |
+            yt-report-state-
+
+      - name: Run daily YouTube report & email
+        env:
+          YT_TOKEN_ND_EXPLAINS: ${{ secrets.YT_TOKEN_ND_EXPLAINS }}
+          YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
+          YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
+          YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
+        run: python daily_yt_report.py --limit 5 --days 28
+
+      - name: Save updated state for tomorrow
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state/yt_daily_report_state.json
+          key: yt-report-state-${{ github.run_id }}
