@@ -37,6 +37,7 @@ jobs:
           YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
           YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
           YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}

@@ -7,6 +7,9 @@ Reads the 4 channel OAuth tokens from base64-encoded environment variables:
   - YT_TOKEN_RENUS_DIVINE_DIARY
   - YT_TOKEN_SIMPLY_EXPLAINED_3D
 
+Optional:
+  - GEMINI_API_KEY (enables 2 ready-to-paste title rewrites for 48h stalled videos)
+
 And emails a clean HTML report via Gmail SMTP using:
   - SMTP_USERNAME
   - SMTP_PASSWORD (16-char Gmail App Password)
@@ -22,6 +25,9 @@ import pickle
 import re
 import smtplib
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -43,7 +49,21 @@ CHANNELS = [
     ("Simply Explained 3D", "YT_TOKEN_SIMPLY_EXPLAINED_3D"),
 ]
 
+CHANNEL_TITLE_RULES = {
+    "ND Explains": "Punchy English curiosity-gap YouTube title (45–65 chars), zero clickbait fluff.",
+    "Soulbound Studio": "Cinematic English voxel superhero drama title (45–65 chars), emotional or stakes-driven.",
+    "Renu's Divine Diary": "Tight <=60-char bilingual/Hindi (Devanagari + English hook) devotional title with 1 subtle emoji.",
+    "Simply Explained 3D": "Engaging Hindi (Devanagari) or Hinglish 3D history/engineering curiosity title (<=65 chars).",
+}
+
 NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
+STALLED_MIN_HOURS = float(os.environ.get("STALLED_MIN_HOURS", "48") or "48")
+STALLED_MAX_DAYS = float(os.environ.get("STALLED_MAX_DAYS", "14") or "14")
+STALLED_VIEWS_THRESHOLD = int(os.environ.get("STALLED_VIEWS_THRESHOLD", "300") or "300")
+LOW_RUNWAY_DAYS = float(os.environ.get("LOW_RUNWAY_DAYS", "3.0") or "3.0")
+GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+GEMINI_FALLBACK_MODEL = (os.environ.get("GEMINI_FALLBACK_MODEL") or "gemini-2.5-flash").strip()
 
 
 def country_flag(code: str) -> str:
@@ -59,6 +79,15 @@ def parse_iso_duration(iso: str) -> int:
         return 0
     h, mn, s = (int(x or 0) for x in m.groups())
     return h * 3600 + mn * 60 + s
+
+
+def parse_iso_dt(iso: str) -> Optional[dt.datetime]:
+    if not iso:
+        return None
+    try:
+        return dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except Exception:
+        return None
 
 
 def fmt_sec(seconds: Optional[float]) -> str:
@@ -102,6 +131,52 @@ def save_state(state: Dict[str, Any]) -> None:
     state["last_run"] = dt.datetime.now(NPT).isoformat()
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def suggest_stalled_titles(channel: str, current_title: str, desc: str) -> List[str]:
+    """Generate 2 sharper YouTube title alternatives via Gemini if GEMINI_API_KEY is set."""
+    if not GEMINI_KEY:
+        return []
+    style = CHANNEL_TITLE_RULES.get(channel, "Punchy, high-CTR YouTube title (45–65 chars).")
+    prompt = (
+        f"You are a YouTube packaging strategist for '{channel}'.\n"
+        f"Style rule: {style}\n"
+        f"This video stalled under {STALLED_VIEWS_THRESHOLD} views after 48h.\n"
+        f"Current title: {current_title}\n"
+        f"Description snippet: {(desc or '')[:450]}\n\n"
+        "Give EXACTLY 2 stronger, scroll-stopping alternative titles that keep the exact topic accurate. "
+        "Output ONLY the 2 titles, one per line, no numbering, no quotes, no Markdown."
+    )
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+    for model in models:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            f"?key={urllib.parse.quote(GEMINI_KEY)}"
+        )
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.8, "maxOutputTokens": 220},
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                out = json.loads(resp.read().decode())
+            parts = out["candidates"][0]["content"]["parts"]
+            raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+            lines = []
+            for ln in raw.splitlines():
+                cleaned = re.sub(r"^\s*[-*\d.)]+\s*", "", ln).strip().strip('"\'')
+                if len(cleaned) >= 12:
+                    lines.append(cleaned)
+            if lines:
+                return lines[:2]
+        except Exception:
+            continue
+    return []
 
 
 def analyze_retention(
@@ -255,11 +330,14 @@ def fetch_new_comments(
 def fetch_channel_data(
     label: str, env_var: str, limit: int, days: int, state: Dict[str, Any], is_first_run: bool
 ) -> Dict[str, Any]:
+    now_utc = dt.datetime.now(dt.timezone.utc)
     out: Dict[str, Any] = {
         "channel": label,
         "status": "ok",
         "error": None,
         "subs": 0,
+        "queue": {"count": 0, "runway_days": 0.0, "next_npt": None, "last_npt": None},
+        "stalled_videos": [],
         "videos": [],
         "all_seen_ids": [],
     }
@@ -277,17 +355,50 @@ def fetch_channel_data(
         out["subs"] = int(ch["statistics"].get("subscriberCount", 0))
         uploads_id = ch["contentDetails"]["relatedPlaylists"]["uploads"]
 
+        # Pull up to 30 recent uploads so scheduled queue + recent public videos are both captured
+        scan_max = max(30, min(limit + 20, 50))
         pl_items = yt.playlistItems().list(
-            part="snippet", playlistId=uploads_id, maxResults=max(1, min(limit, 50))
+            part="snippet", playlistId=uploads_id, maxResults=scan_max
         ).execute().get("items", [])
-        video_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
-        if not video_ids:
+        all_video_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
+        if not all_video_ids:
             return out
 
         vid_resp = yt.videos().list(
-            part="snippet,statistics,contentDetails", id=",".join(video_ids)
+            part="snippet,statistics,contentDetails,status", id=",".join(all_video_ids)
         ).execute()
         vid_map = {v["id"]: v for v in vid_resp.get("items", [])}
+
+        # 1. Queue Runway: count future scheduled uploads (private + publishAt > now)
+        scheduled_dts: List[dt.datetime] = []
+        public_ids: List[str] = []
+        for vid in all_video_ids:
+            v = vid_map.get(vid)
+            if not v:
+                continue
+            st = v.get("status", {})
+            privacy = st.get("privacyStatus", "")
+            pub_at_dt = parse_iso_dt(st.get("publishAt", ""))
+            if pub_at_dt and pub_at_dt > now_utc:
+                scheduled_dts.append(pub_at_dt)
+            elif privacy == "public":
+                public_ids.append(vid)
+
+        if scheduled_dts:
+            scheduled_dts.sort()
+            runway_days = round((scheduled_dts[-1] - now_utc).total_seconds() / 86400.0, 1)
+            out["queue"] = {
+                "count": len(scheduled_dts),
+                "runway_days": max(0.0, runway_days),
+                "next_npt": scheduled_dts[0].astimezone(NPT).strftime("%b %d, %H:%M"),
+                "last_npt": scheduled_dts[-1].astimezone(NPT).strftime("%b %d"),
+            }
+
+        # Use top `limit` public videos for detailed cards, and up to 12 public videos for stalled radar
+        report_ids = public_ids[:limit]
+        radar_ids = public_ids[:max(limit, 12)]
+        if not radar_ids:
+            return out
 
         end_date = dt.date.today().isoformat()
         start_date = (dt.date.today() - dt.timedelta(days=days)).isoformat()
@@ -299,7 +410,7 @@ def fetch_channel_data(
                 startDate=start_date,
                 endDate=end_date,
                 dimensions="video",
-                filters=f"video=={','.join(video_ids)}",
+                filters=f"video=={','.join(radar_ids)}",
                 metrics=(
                     "views,estimatedMinutesWatched,averageViewDuration,"
                     "averageViewPercentage,likes,comments,shares,"
@@ -316,7 +427,38 @@ def fetch_channel_data(
         prev_videos = state.get("videos", {})
         seen_ids = set(state.get("seen_comment_ids", []))
 
-        for vid in video_ids:
+        # 2. 48h Stalled-Video Radar (public videos 48h..14d old with low views)
+        for vid in radar_ids:
+            v = vid_map.get(vid)
+            if not v:
+                continue
+            pub_dt = parse_iso_dt(v["snippet"].get("publishedAt", ""))
+            if not pub_dt:
+                continue
+            age_hours = (now_utc - pub_dt).total_seconds() / 3600.0
+            if age_hours < STALLED_MIN_HOURS or age_hours > STALLED_MAX_DAYS * 24.0:
+                continue
+            stats = v.get("statistics", {})
+            live_views = int(stats.get("viewCount", 0))
+            arow = analytics_map.get(vid)
+            apv_pct = float(arow.get("averageViewPercentage", 0)) if arow else None
+            is_stalled = (live_views < STALLED_VIEWS_THRESHOLD) or (
+                apv_pct is not None and apv_pct < 45.0 and live_views < 500
+            )
+            if is_stalled:
+                out["stalled_videos"].append({
+                    "video_id": vid,
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "studio_url": f"https://studio.youtube.com/video/{vid}/edit",
+                    "title": v["snippet"]["title"],
+                    "description": v["snippet"].get("description", ""),
+                    "age_days": round(age_hours / 24.0, 1),
+                    "views": live_views,
+                    "apv_pct": round(apv_pct, 1) if apv_pct is not None else None,
+                    "suggested_titles": [],
+                })
+
+        for vid in report_ids:
             v = vid_map.get(vid)
             if not v:
                 continue
@@ -395,12 +537,19 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     total_delta = 0
     total_watch = 0.0
     total_subs_net = 0
+    low_queue_count = 0
     all_new_comments: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
     trim_alerts: List[Tuple[str, Dict[str, Any]]] = []
+    stalled_alerts: List[Tuple[str, Dict[str, Any]]] = []
 
     for rep in reports:
         if rep["status"] != "ok":
             continue
+        q = rep.get("queue", {})
+        if q.get("count", 0) == 0 or q.get("runway_days", 0.0) < LOW_RUNWAY_DAYS:
+            low_queue_count += 1
+        for sv in rep.get("stalled_videos", []):
+            stalled_alerts.append((rep["channel"], sv))
         for v in rep["videos"]:
             total_views += v["views"]
             if v["views_delta"] is not None:
@@ -415,9 +564,93 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             if ret and (ret.get("trim_zone") or (ret.get("worst_drop_pts", 0) >= 18)):
                 trim_alerts.append((rep["channel"], v))
 
+    # Enrich top 4 stalled videos with 2 ready-to-paste Gemini title rewrites (if key present)
+    stalled_alerts.sort(key=lambda pair: pair[1]["views"])
+    for ch_name, sv in stalled_alerts[:4]:
+        sv["suggested_titles"] = suggest_stalled_titles(ch_name, sv["title"], sv.get("description", ""))
+
     delta_badge = f" ({fmt_delta(total_delta)})" if total_delta else ""
     cmt_count = len(all_new_comments)
-    subject = f"📊 YouTube Daily Report ({now_npt.strftime('%b %d')}) • {total_views:,}v{delta_badge} • {cmt_count} new cmt"
+    alert_parts = []
+    if low_queue_count:
+        alert_parts.append(f"⚠️ {low_queue_count} low queue")
+    if stalled_alerts:
+        alert_parts.append(f"🚨 {len(stalled_alerts)} stalled")
+    alert_suffix = f" • {' • '.join(alert_parts)}" if alert_parts else ""
+    subject = (
+        f"📊 YouTube Daily Report ({now_npt.strftime('%b %d')}) • "
+        f"{total_views:,}v{delta_badge} • {cmt_count} new cmt{alert_suffix}"
+    )
+
+    # Queue Runway strip
+    queue_cells = []
+    for rep in reports:
+        if rep["status"] != "ok":
+            continue
+        q = rep.get("queue", {})
+        cnt = q.get("count", 0)
+        r_days = q.get("runway_days", 0.0)
+        if cnt == 0 or r_days < 2.0:
+            bg, border, badge_col, status_txt = "#fef2f2", "#fecaca", "#b91c1c", "REFILL NOW"
+        elif r_days < 5.0:
+            bg, border, badge_col, status_txt = "#fffbeb", "#fde68a", "#b45309", f"{r_days:.1f}d runway"
+        else:
+            bg, border, badge_col, status_txt = "#f0fdf4", "#bbf7d0", "#15803d", f"{r_days:.1f}d runway"
+        sub_line = f'Until {q["last_npt"]}' if q.get("last_npt") else "0 scheduled"
+        queue_cells.append(
+            f'<td style="width:25%;padding:8px 8px;background:{bg};border:1px solid {border};border-radius:8px;vertical-align:top;text-align:center;">'
+            f'<div style="font-size:11px;font-weight:700;color:#0f172a;">{html.escape(rep["channel"])}</div>'
+            f'<div style="font-size:15px;font-weight:800;color:{badge_col};margin-top:3px;">{cnt} queued</div>'
+            f'<div style="font-size:10px;font-weight:700;color:{badge_col};margin-top:2px;">{status_txt}</div>'
+            f'<div style="font-size:10px;color:#64748b;margin-top:2px;">{html.escape(sub_line)}</div>'
+            f'</td>'
+        )
+    queue_html = (
+        '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:16px;">'
+        '<div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">📅 Upload Queue Runway</div>'
+        '<table role="presentation" style="width:100%;border-collapse:separate;border-spacing:6px 0;"><tr>'
+        + "".join(queue_cells)
+        + '</tr></table></div>'
+    )
+
+    # 48h Stalled-Video Radar
+    if stalled_alerts:
+        stalled_rows = []
+        for ch_name, sv in stalled_alerts[:6]:
+            apv_bit = f' • APV <b>{sv["apv_pct"]}%</b>' if sv.get("apv_pct") is not None else ""
+            ideas_html = ""
+            if sv.get("suggested_titles"):
+                idea_lis = "".join(
+                    f'<li style="margin:2px 0;color:#0f172a;">{html.escape(t)}</li>'
+                    for t in sv["suggested_titles"]
+                )
+                ideas_html = (
+                    '<div style="margin-top:6px;padding:6px 10px;background:#fff7ed;border-radius:6px;font-size:12px;">'
+                    '<div style="font-size:10px;font-weight:700;color:#c2410c;text-transform:uppercase;">Title Rewrite Ideas</div>'
+                    f'<ul style="margin:3px 0 0 16px;padding:0;">{idea_lis}</ul></div>'
+                )
+            stalled_rows.append(
+                '<tr><td style="padding:10px 12px;border-bottom:1px solid #fecaca;font-size:13px;">'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+                f'<div><b>{html.escape(ch_name)}</b> <span style="color:#64748b;font-size:11px;">• {sv["age_days"]}d old • <b>{sv["views"]:,}v</b>{apv_bit}</span></div>'
+                f'<div><a href="{sv["studio_url"]}" style="background:#dc2626;color:#ffffff;padding:3px 8px;border-radius:5px;font-size:11px;font-weight:700;text-decoration:none;">Edit in Studio</a></div>'
+                '</div>'
+                f'<div style="margin-top:4px;"><a href="{sv["url"]}" style="color:#0f172a;font-weight:600;text-decoration:none;">{html.escape(sv["title"])}</a></div>'
+                + ideas_html
+                + '</td></tr>'
+            )
+        stalled_html = (
+            '<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:14px 16px;margin-bottom:16px;">'
+            f'<div style="font-size:13px;font-weight:700;color:#b91c1c;margin-bottom:6px;">🚨 48h Stalled-Video Radar ({len(stalled_alerts)} under {STALLED_VIEWS_THRESHOLD}v or &lt;45% APV)</div>'
+            '<table role="presentation" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;">'
+            + "".join(stalled_rows)
+            + '</table></div>'
+        )
+    else:
+        stalled_html = (
+            '<div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:#15803d;">'
+            '✅ <b>No stalled videos</b> in the 48h–14d window across all 4 channels.</div>'
+        )
 
     if all_new_comments:
         rows = [
@@ -581,6 +814,8 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         </td>
       </tr></table>
     </div>
+    {queue_html}
+    {stalled_html}
     {comments_html}
     {trim_html}
     {''.join(channel_blocks)}
