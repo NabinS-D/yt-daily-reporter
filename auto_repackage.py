@@ -39,9 +39,9 @@ from googleapiclient.errors import HttpError
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
 
 MIN_AGE_HOURS = float(os.environ.get("MIN_AGE_HOURS", "48") or "48")
 MAX_AGE_DAYS = float(os.environ.get("MAX_AGE_DAYS", "21") or "21")
@@ -191,7 +191,7 @@ def log_repackage(record: dict) -> None:
         writer.writerow({k: record.get(k, "") for k in REPACKAGE_FIELDS})
 
 
-def _call_mistral_json(prompt: str, model: str) -> dict:
+def _call_groq_json(prompt: str, model: str) -> dict:
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -200,11 +200,11 @@ def _call_mistral_json(prompt: str, model: str) -> dict:
         "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(
-        "https://api.mistral.ai/v1/chat/completions",
+        "https://api.groq.com/openai/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {MISTRAL_KEY}",
+            "Authorization": f"Bearer {GROQ_KEY}",
         },
         method="POST",
     )
@@ -215,6 +215,7 @@ def _call_mistral_json(prompt: str, model: str) -> dict:
         raw = "".join(p.get("text", "") for p in raw_c if isinstance(p, dict) and p.get("type") == "text").strip()
     else:
         raw = (raw_c or "").strip()
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
     return json.loads(raw)
 
@@ -225,12 +226,12 @@ def _call_gemini_json(prompt: str) -> dict:
         providers.append(("gemini", GEMINI_MODEL))
         if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
             providers.append(("gemini", GEMINI_FALLBACK_MODEL))
-    if MISTRAL_KEY:
-        providers.append(("mistral", MISTRAL_MODEL))
-        if MISTRAL_FALLBACK_MODEL and MISTRAL_FALLBACK_MODEL != MISTRAL_MODEL:
-            providers.append(("mistral", MISTRAL_FALLBACK_MODEL))
+    if GROQ_KEY:
+        providers.append(("groq", GROQ_MODEL))
+        if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+            providers.append(("groq", GROQ_FALLBACK_MODEL))
     if not providers:
-        raise RuntimeError("Neither GEMINI_API_KEY nor MISTRAL_API_KEY is set")
+        raise RuntimeError("Neither GEMINI_API_KEY nor GROQ_API_KEY is set")
 
     last_err = "unknown"
     for provider, model in providers:
@@ -258,7 +259,7 @@ def _call_gemini_json(prompt: str) -> dict:
                     raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
                     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
                     return json.loads(raw)
-                return _call_mistral_json(prompt, model)
+                return _call_groq_json(prompt, model)
             except urllib.error.HTTPError as e:
                 last_err = f"{provider}/{model} HTTP {e.code}"
                 if e.code in (429, 500, 502, 503, 504) and attempt < 2:
