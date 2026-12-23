@@ -388,23 +388,37 @@ def fetch_channel_data(
         out["subs"] = int(ch["statistics"].get("subscriberCount", 0))
         uploads_id = ch["contentDetails"]["relatedPlaylists"]["uploads"]
 
-        # Pull up to 30 recent uploads so scheduled queue + recent public videos are both captured
-        scan_max = max(30, min(limit + 20, 50))
+        # Pull up to 50 from uploads playlist AND 50 from search(forMine=True, order=date)
+        # because YouTube's uploads playlist can omit or bury scheduled/private Shorts
         pl_items = yt.playlistItems().list(
-            part="snippet", playlistId=uploads_id, maxResults=scan_max
+            part="snippet", playlistId=uploads_id, maxResults=50
         ).execute().get("items", [])
-        all_video_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
+        pl_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
+
+        search_ids: List[str] = []
+        try:
+            s_items = yt.search().list(
+                part="snippet", forMine=True, type="video", order="date", maxResults=50
+            ).execute().get("items", [])
+            search_ids = [i["id"]["videoId"] for i in s_items if (i.get("id") or {}).get("videoId")]
+        except Exception:
+            pass
+
+        all_video_ids = list(dict.fromkeys(pl_ids + search_ids))
         if not all_video_ids:
             return out
 
-        vid_resp = yt.videos().list(
-            part="snippet,statistics,contentDetails,status", id=",".join(all_video_ids)
-        ).execute()
-        vid_map = {v["id"]: v for v in vid_resp.get("items", [])}
+        vid_map: Dict[str, Any] = {}
+        for i in range(0, len(all_video_ids), 50):
+            vid_resp = yt.videos().list(
+                part="snippet,statistics,contentDetails,status", id=",".join(all_video_ids[i:i + 50])
+            ).execute()
+            for v in vid_resp.get("items", []):
+                vid_map[v["id"]] = v
 
         # 1. Queue Runway: count future scheduled uploads (private + publishAt > now)
         scheduled_dts: List[dt.datetime] = []
-        public_ids: List[str] = []
+        public_pairs: List[Tuple[str, str]] = []
         for vid in all_video_ids:
             v = vid_map.get(vid)
             if not v:
@@ -415,7 +429,10 @@ def fetch_channel_data(
             if pub_at_dt and pub_at_dt > now_utc:
                 scheduled_dts.append(pub_at_dt)
             elif privacy == "public":
-                public_ids.append(vid)
+                public_pairs.append((v.get("snippet", {}).get("publishedAt", ""), vid))
+
+        public_pairs.sort(key=lambda pair: pair[0], reverse=True)
+        public_ids = [vid for _, vid in public_pairs]
 
         if scheduled_dts:
             scheduled_dts.sort()
