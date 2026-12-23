@@ -40,8 +40,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() o
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-5-nano").strip() or "mistral-5-nano"
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
 
 MIN_AGE_HOURS = float(os.environ.get("MIN_AGE_HOURS", "48") or "48")
 MAX_AGE_DAYS = float(os.environ.get("MAX_AGE_DAYS", "21") or "21")
@@ -196,7 +196,7 @@ def _call_mistral_json(prompt: str, model: str) -> dict:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.75,
-        "max_tokens": 1400,
+        "max_tokens": 3000,
         "response_format": {"type": "json_object"},
     }
     req = urllib.request.Request(
@@ -210,7 +210,11 @@ def _call_mistral_json(prompt: str, model: str) -> dict:
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         out = json.loads(resp.read().decode("utf-8"))
-    raw = (out["choices"][0]["message"].get("content") or "").strip()
+    raw_c = out["choices"][0]["message"].get("content")
+    if isinstance(raw_c, list):
+        raw = "".join(p.get("text", "") for p in raw_c if isinstance(p, dict) and p.get("type") == "text").strip()
+    else:
+        raw = (raw_c or "").strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
     return json.loads(raw)
 
