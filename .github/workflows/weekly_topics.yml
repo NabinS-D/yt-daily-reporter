@@ -1,0 +1,66 @@
+name: Sunday Comment-Driven Topic Generator
+
+on:
+  schedule:
+    - cron: '30 3 * * 0' # Every Sunday at 09:15 NPT (03:30 UTC)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (preview in logs without sending email)"
+        type: boolean
+        default: false
+      ideas:
+        description: "Number of video ideas per channel"
+        type: string
+        default: "5"
+
+permissions:
+  contents: write
+
+jobs:
+  topics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate Sunday Comment-Driven Topic Brief
+        env:
+          YT_TOKEN_ND_EXPLAINS: ${{ secrets.YT_TOKEN_ND_EXPLAINS }}
+          YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
+          YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
+          YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
+        run: |
+          IDEAS="${{ inputs.ideas || '5' }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python weekly_topic_generator.py --ideas "$IDEAS" --dry-run
+          else
+            python weekly_topic_generator.py --ideas "$IDEAS"
+          fi
+
+      - name: Archive weekly topic bank to logs/weekly_topics/
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ -n "$(git status --porcelain logs/weekly_topics/)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add logs/weekly_topics/
+            git commit -m "Archive Sunday comment-driven topic brief [skip ci]" || true
+            git pull --rebase origin main || true
+            git push origin main || true
+          fi
