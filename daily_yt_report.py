@@ -64,6 +64,9 @@ LOW_RUNWAY_DAYS = float(os.environ.get("LOW_RUNWAY_DAYS", "3.0") or "3.0")
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 GEMINI_FALLBACK_MODEL = (os.environ.get("GEMINI_FALLBACK_MODEL") or "gemini-2.5-flash").strip()
+GROQ_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = (os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
+GROQ_FALLBACK_MODEL = (os.environ.get("GROQ_FALLBACK_MODEL") or "qwen/qwen3.8-27b").strip()
 
 
 def country_flag(code: str) -> str:
@@ -134,8 +137,8 @@ def save_state(state: Dict[str, Any]) -> None:
 
 
 def suggest_stalled_titles(channel: str, current_title: str, desc: str) -> List[str]:
-    """Generate 2 sharper YouTube title alternatives via Gemini if GEMINI_API_KEY is set."""
-    if not GEMINI_KEY:
+    """Generate 2 sharper YouTube title alternatives via Gemini -> Groq fallback."""
+    if not GEMINI_KEY and not GROQ_KEY:
         return []
     style = CHANNEL_TITLE_RULES.get(channel, "Punchy, high-CTR YouTube title (45–65 chars).")
     prompt = (
@@ -147,26 +150,56 @@ def suggest_stalled_titles(channel: str, current_title: str, desc: str) -> List[
         "Give EXACTLY 2 stronger, scroll-stopping alternative titles that keep the exact topic accurate. "
         "Output ONLY the 2 titles, one per line, no numbering, no quotes, no Markdown."
     )
-    models = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models.append(GEMINI_FALLBACK_MODEL)
-    for model in models:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            f"?key={urllib.parse.quote(GEMINI_KEY)}"
-        )
-        body = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.8, "maxOutputTokens": 220},
-        }
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST"
-        )
+    providers: List[Tuple[str, str]] = []
+    if GEMINI_KEY:
+        providers.append(("gemini", GEMINI_MODEL))
+        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+            providers.append(("gemini", GEMINI_FALLBACK_MODEL))
+    if GROQ_KEY:
+        providers.append(("groq", GROQ_MODEL))
+        if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+            providers.append(("groq", GROQ_FALLBACK_MODEL))
+
+    for provider, model in providers:
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                out = json.loads(resp.read().decode())
-            parts = out["candidates"][0]["content"]["parts"]
-            raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+            if provider == "gemini":
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    f"?key={urllib.parse.quote(GEMINI_KEY)}"
+                )
+                body = {
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.8, "maxOutputTokens": 220},
+                }
+                req = urllib.request.Request(
+                    url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    out = json.loads(resp.read().decode())
+                parts = out["candidates"][0]["content"]["parts"]
+                raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+            else:
+                body = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.8,
+                    "max_tokens": 800,
+                }
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=json.dumps(body).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "Authorization": f"Bearer {GROQ_KEY}",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    out = json.loads(resp.read().decode())
+                raw = (out["choices"][0]["message"].get("content") or "").strip()
+                raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
             lines = []
             for ln in raw.splitlines():
                 cleaned = re.sub(r"^\s*[-*\d.)]+\s*", "", ln).strip().strip('"\'')
@@ -659,6 +692,109 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
                 + '</table></div>'
             )
 
+    # 1c. Post-Repackage 7-Day Lift Tracker (reads state/repackage_lift_snapshot.json)
+    lift_html = ""
+    lift_snap_path = STATE_DIR / "repackage_lift_snapshot.json"
+    if lift_snap_path.exists():
+        try:
+            snap = json.loads(lift_snap_path.read_text(encoding="utf-8"))
+        except Exception:
+            snap = {}
+        eval_rows = snap.get("recent_evaluated") or []
+        watch_rows = snap.get("in_flight") or []
+        board = snap.get("hook_leaderboard") or []
+        s_meta = snap.get("summary") or {}
+        if eval_rows or watch_rows:
+            parts_lift: List[str] = []
+            if board:
+                pills = []
+                for b in board[:4]:
+                    pills.append(
+                        '<span style="display:inline-block;background:#ffffff;border:1px solid #ddd6fe;border-radius:999px;padding:3px 9px;margin:2px 4px 2px 0;font-size:11px;color:#4c1d95;">'
+                        f'<b>{html.escape(b["style"])}</b> &bull; {b["revival_rate_pct"]:.0f}% revived (avg {b["avg_lift"]:+.0f}v)</span>'
+                    )
+                parts_lift.append(
+                    '<div style="margin-bottom:10px;font-size:11px;color:#5b21b6;">'
+                    '<div style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;">Winning Hook Styles (7-Day Lift)</div>'
+                    + "".join(pills)
+                    + '</div>'
+                )
+            if eval_rows:
+                e_trs = []
+                for idx, r in enumerate(eval_rows[:6]):
+                    border_top = 'border-top:1px solid #ede9fe;' if idx > 0 else ''
+                    verdict = r.get("verdict", "")
+                    if verdict == "REVIVED":
+                        v_bg, v_col, v_lbl = "#dcfce7", "#15803d", "REVIVED"
+                    elif verdict == "MODERATE_LIFT":
+                        v_bg, v_col, v_lbl = "#fef3c7", "#b45309", "MODERATE"
+                    elif verdict == "NEEDS_ATTEMPT_2":
+                        v_bg, v_col, v_lbl = "#fee2e2", "#b91c1c", "NEEDS ATTEMPT #2"
+                    else:
+                        v_bg, v_col, v_lbl = "#f1f5f9", "#475569", "MAX ATTEMPTS"
+                    studio_url = f'https://studio.youtube.com/video/{r["video_id"]}/edit'
+                    lift_val = int(r.get("views_lift", 0) or 0)
+                    lift_col = "#15803d" if lift_val >= 30 else "#b91c1c"
+                    e_trs.append(
+                        f'<tr><td style="padding:10px 12px;{border_top}font-size:12px;">'
+                        '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;"><tr>'
+                        '<td style="vertical-align:middle;text-align:left;padding-right:8px;">'
+                        f'<span style="display:inline-block;background:{v_bg};color:{v_col};padding:2px 7px;border-radius:999px;font-size:10px;font-weight:800;">{v_lbl}</span> '
+                        f'<span style="font-weight:800;color:#0f172a;">{html.escape(r.get("channel", ""))}</span>'
+                        f'<span style="color:#64748b;font-size:11px;"> &bull; #{r.get("attempt", 1)} &bull; {html.escape(r.get("hook_style", ""))}</span>'
+                        '</td>'
+                        '<td style="vertical-align:middle;text-align:right;white-space:nowrap;">'
+                        f'<span style="font-weight:800;color:{lift_col};">{r.get("views_before", 0):,}v &rarr; {r.get("views_after", 0):,}v ({lift_val:+,}v)</span>'
+                        '</td></tr></table>'
+                        f'<div style="margin-top:4px;font-size:13px;font-weight:700;color:#0f172a;line-height:1.35;"><a href="{studio_url}" style="color:#0f172a;text-decoration:none;">{html.escape(r.get("new_title", ""))}</a></div>'
+                        '</td></tr>'
+                    )
+                parts_lift.append(
+                    '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #ddd6fe;margin-bottom:8px;">'
+                    + "".join(e_trs)
+                    + '</table>'
+                )
+            if watch_rows:
+                w_trs = []
+                for idx, r in enumerate(watch_rows[:6]):
+                    border_top = 'border-top:1px solid #ede9fe;' if idx > 0 else ''
+                    lift_val = int(r.get("views_lift", 0) or 0)
+                    lift_col = "#15803d" if lift_val > 0 else "#64748b"
+                    w_trs.append(
+                        f'<tr><td style="padding:9px 12px;{border_top}font-size:12px;">'
+                        '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;"><tr>'
+                        '<td style="vertical-align:middle;text-align:left;padding-right:8px;">'
+                        f'<span style="display:inline-block;background:#ede9fe;color:#5b21b6;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:800;">DAY {r.get("days_elapsed", 0):.1f}/{r.get("eval_days", 7):.0f}</span> '
+                        f'<span style="font-weight:800;color:#0f172a;">{html.escape(r.get("channel", ""))}</span>'
+                        f'<span style="color:#64748b;font-size:11px;"> &bull; {html.escape(r.get("hook_style", ""))}</span>'
+                        '</td>'
+                        '<td style="vertical-align:middle;text-align:right;white-space:nowrap;">'
+                        f'<span style="font-weight:800;color:{lift_col};">{r.get("views_before", 0):,}v &rarr; {r.get("views_now", 0):,}v ({lift_val:+,}v)</span>'
+                        '</td></tr></table>'
+                        f'<div style="margin-top:4px;font-size:12px;color:#334155;line-height:1.35;">{html.escape(r.get("new_title", ""))}</div>'
+                        '</td></tr>'
+                    )
+                parts_lift.append(
+                    '<div style="font-size:11px;font-weight:700;color:#5b21b6;margin:6px 0 4px 2px;">Active 7-Day Watchlist (tracking early lift)</div>'
+                    '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #ddd6fe;">'
+                    + "".join(w_trs)
+                    + '</table>'
+                )
+            sub_bits = []
+            if s_meta.get("total_evaluated"):
+                sub_bits.append(f'{s_meta.get("revived", 0)}/{s_meta.get("total_evaluated", 0)} revived')
+            if s_meta.get("needs_attempt_2"):
+                sub_bits.append(f'{s_meta.get("needs_attempt_2")} need Attempt #2')
+            if s_meta.get("in_flight"):
+                sub_bits.append(f'{s_meta.get("in_flight")} watching')
+            sub_hdr = f' ({ " • ".join(sub_bits) })' if sub_bits else ''
+            lift_html = (
+                '<div class="card-pad" style="background:#f5f3ff;border:1px solid #ddd6fe;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
+                f'<div style="font-size:13px;font-weight:800;color:#5b21b6;margin-bottom:8px;">📈 Repackage 7-Day Lift Tracker{sub_hdr}</div>'
+                + "".join(parts_lift)
+                + '</div>'
+            )
+
     # 2. 48h Stalled-Video Radar (Gmail-safe 2-col table header so button aligns right)
     if stalled_alerts:
         stalled_rows = []
@@ -896,6 +1032,7 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     </div>
     {queue_html}
     {repackaged_html}
+    {lift_html}
     {stalled_html}
     {comments_html}
     {trim_html}
