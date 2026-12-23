@@ -60,7 +60,7 @@ NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
 STALLED_MIN_HOURS = float(os.environ.get("STALLED_MIN_HOURS", "48") or "48")
 STALLED_MAX_DAYS = float(os.environ.get("STALLED_MAX_DAYS", "14") or "14")
 STALLED_VIEWS_THRESHOLD = int(os.environ.get("STALLED_VIEWS_THRESHOLD", "300") or "300")
-LOW_RUNWAY_DAYS = float(os.environ.get("LOW_RUNWAY_DAYS", "3.0") or "3.0")
+LOW_RUNWAY_DAYS = float(os.environ.get("LOW_RUNWAY_DAYS", "2.0") or "2.0")
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 GEMINI_FALLBACK_MODEL = (os.environ.get("GEMINI_FALLBACK_MODEL") or "gemini-2.5-flash").strip()
@@ -538,7 +538,7 @@ def fetch_channel_data(
                 "title": v["snippet"]["title"],
                 "published_at": v["snippet"]["publishedAt"],
                 "duration_sec": dur_sec,
-                "format": "Short" if 0 < dur_sec <= 75 else "Long-form",
+                "format": "Short" if 0 < dur_sec <= 180 else "Long-form",
                 "views": live_views,
                 "views_delta": views_delta,
                 "likes": live_likes,
@@ -592,6 +592,23 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     trim_alerts: List[Tuple[str, Dict[str, Any]]] = []
     stalled_alerts: List[Tuple[str, Dict[str, Any]]] = []
 
+    # Exclude videos already auto-repackaged within the last 7d from manual Stalled Radar
+    recently_repackaged_ids: set[str] = set()
+    repack_log_path = Path(__file__).parent / "logs" / "repackage_log.jsonl"
+    if repack_log_path.exists():
+        cutoff_7d = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)
+        for ln in repack_log_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+                ts = parse_iso_dt(rec.get("timestamp_utc", ""))
+                if ts and ts >= cutoff_7d and rec.get("video_id"):
+                    recently_repackaged_ids.add(rec["video_id"])
+            except Exception:
+                continue
+
     for rep in reports:
         if rep["status"] != "ok":
             continue
@@ -599,7 +616,8 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         if q.get("count", 0) == 0 or q.get("runway_days", 0.0) < LOW_RUNWAY_DAYS:
             low_queue_count += 1
         for sv in rep.get("stalled_videos", []):
-            stalled_alerts.append((rep["channel"], sv))
+            if sv.get("video_id") not in recently_repackaged_ids:
+                stalled_alerts.append((rep["channel"], sv))
         for v in rep["videos"]:
             total_views += v["views"]
             if v["views_delta"] is not None:

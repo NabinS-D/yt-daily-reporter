@@ -50,7 +50,7 @@ COOLDOWN_DAYS = float(os.environ.get("COOLDOWN_DAYS", "7") or "7")
 MAX_REPACKAGES_PER_VIDEO = int(os.environ.get("MAX_REPACKAGES_PER_VIDEO", "2") or "2")
 MAX_UPDATES_PER_RUN = int(os.environ.get("MAX_UPDATES_PER_RUN", "4") or "4")
 MAX_UPDATES_PER_CHANNEL = int(os.environ.get("MAX_UPDATES_PER_CHANNEL", "2") or "2")
-SCAN_VIDEOS_PER_CHANNEL = int(os.environ.get("SCAN_VIDEOS_PER_CHANNEL", "25") or "25")
+SCAN_VIDEOS_PER_CHANNEL = int(os.environ.get("SCAN_VIDEOS_PER_CHANNEL", "50") or "50")
 
 LOG_DIR = Path(__file__).parent / "logs"
 REPACKAGE_JSONL = LOG_DIR / "repackage_log.jsonl"

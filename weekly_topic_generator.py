@@ -140,8 +140,9 @@ def collect_channel_signals(ch: Dict[str, Any], scan_videos: int = 20) -> Dict[s
     subs = int(ch_resp["items"][0]["statistics"].get("subscriberCount", 0))
     uploads_id = ch_resp["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
 
+    # Pull 50 from uploads so scheduled/private Shorts at the top never crowd out public videos
     pl_items = yt.playlistItems().list(
-        part="snippet", playlistId=uploads_id, maxResults=scan_videos
+        part="snippet", playlistId=uploads_id, maxResults=50
     ).execute().get("items", [])
     vids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
 
@@ -165,6 +166,8 @@ def collect_channel_signals(ch: Dict[str, Any], scan_videos: int = 20) -> Dict[s
                     "published": (v["snippet"].get("publishedAt") or "")[:10],
                 }
             )
+        videos.sort(key=lambda x: x["published"], reverse=True)
+        videos = videos[:scan_videos]
 
         comment_targets = sorted(videos, key=lambda x: (-x["comments"], -x["views"]))[:12]
         for v in comment_targets:
