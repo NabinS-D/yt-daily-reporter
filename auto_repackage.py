@@ -204,7 +204,9 @@ def _call_groq_json(prompt: str, model: str) -> dict:
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
+            "Accept": "application/json",
             "Authorization": f"Bearer {GROQ_KEY}",
+            "User-Agent": "curl/8.7.1",
         },
         method="POST",
     )
