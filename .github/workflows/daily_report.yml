@@ -27,22 +27,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state/yt_daily_report_state.json
-          key: yt-report-state-${{ github.run_id }}
+          key: yt-report-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             yt-report-state-
 
-      - name: Auto-repackage stalled videos (up to 4/day, 7d cooldown)
-        env:
-          YT_TOKEN_ND_EXPLAINS: ${{ secrets.YT_TOKEN_ND_EXPLAINS }}
-          YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
-          YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
-          YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          DRY_RUN: "0"
-        run: python auto_repackage.py --apply --max-updates 4
-
+      # Nothing here changes videos. Title changes only happen in the manual Auto-Repackage workflow.
       - name: Track 7-day post-repackage view lift & hook winners
+        continue-on-error: true
         env:
           YT_TOKEN_ND_EXPLAINS: ${{ secrets.YT_TOKEN_ND_EXPLAINS }}
           YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
@@ -50,13 +41,14 @@ jobs:
           YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
         run: python repackage_lift.py
 
-      - name: Commit repackage & lift audit logs (if updated)
+      - name: Commit lift logs (if updated)
+        continue-on-error: true
         run: |
           if [ -n "$(git status --porcelain logs/)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add logs/repackage_log.csv logs/repackage_log.jsonl logs/repackage_lift.csv logs/repackage_lift.jsonl 2>/dev/null || true
-            git commit -m "Log YouTube auto-repackage & 7-day lift activity [skip ci]" || true
+            git add logs/
+            git commit -m "Log 7-day lift results [skip ci]" || true
             git pull --rebase origin main || true
             git push origin main || true
           fi
@@ -75,8 +67,8 @@ jobs:
         run: python daily_yt_report.py --limit 5 --days 28
 
       - name: Save updated state for tomorrow
-        if: always()
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: state/yt_daily_report_state.json
-          key: yt-report-state-${{ github.run_id }}
+          key: yt-report-state-${{ github.run_id }}-${{ github.run_attempt }}

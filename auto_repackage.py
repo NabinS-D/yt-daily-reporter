@@ -522,6 +522,9 @@ def run(dry_run: bool, max_updates: int) -> int:
                 "tags": pkg["tags"],
             },
         }
+        # YouTube resets any snippet field that is left out, so send the audio language back
+        if sn.get("defaultAudioLanguage"):
+            body["snippet"]["defaultAudioLanguage"] = sn["defaultAudioLanguage"]
         try:
             yt.videos().update(part="snippet", body=body).execute()
             log_repackage(

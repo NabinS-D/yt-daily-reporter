@@ -60,6 +60,7 @@ NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
 STALLED_MIN_HOURS = float(os.environ.get("STALLED_MIN_HOURS", "48") or "48")
 STALLED_MAX_DAYS = float(os.environ.get("STALLED_MAX_DAYS", "14") or "14")
 STALLED_VIEWS_THRESHOLD = int(os.environ.get("STALLED_VIEWS_THRESHOLD", "300") or "300")
+MAX_COMMENTS_SHOWN = 40
 LOW_RUNWAY_DAYS = float(os.environ.get("LOW_RUNWAY_DAYS", "2.0") or "2.0")
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
@@ -130,7 +131,8 @@ def load_state() -> Dict[str, Any]:
 
 def save_state(state: Dict[str, Any]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    state["seen_comment_ids"] = state.get("seen_comment_ids", [])[-2000:]
+    # Oldest first, so trimming only ever drops the oldest ids
+    state["seen_comment_ids"] = list(dict.fromkeys(state.get("seen_comment_ids", [])))[-8000:]
     state["last_run"] = dt.datetime.now(NPT).isoformat()
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
@@ -322,46 +324,97 @@ def fetch_top_countries(yta, vid: str, start_date: str, end_date: str) -> List[D
 
 
 def fetch_new_comments(
-    yt, vid: str, own_channel_id: str, seen_ids: set, is_first_run: bool
-) -> Tuple[List[Dict[str, Any]], List[str]]:
-    new_comments: List[Dict[str, Any]] = []
-    discovered_ids: List[str] = []
-    try:
-        resp = yt.commentThreads().list(
-            part="snippet", videoId=vid, order="time", maxResults=15, textFormat="plainText"
-        ).execute()
-    except Exception:
-        return [], []
+    yt, own_channel_id: str, seen_ids: set, since: dt.datetime, max_pages: int = 3
+) -> List[Dict[str, Any]]:
+    """New viewer comments AND replies across the whole channel (any video, any age).
 
-    for item in resp.get("items", []):
-        cid = item["id"]
-        discovered_ids.append(cid)
-        if cid in seen_ids:
-            continue
-        top = item["snippet"]["topLevelComment"]["snippet"]
-        author_cid = (top.get("authorChannelId") or {}).get("value", "")
-        if author_cid == own_channel_id:
-            continue
-        published = top.get("publishedAt", "")
-        if is_first_run and published:
-            try:
-                p_dt = dt.datetime.fromisoformat(published.replace("Z", "+00:00"))
-                if (dt.datetime.now(dt.timezone.utc) - p_dt).total_seconds() > 48 * 3600:
-                    continue
-            except Exception:
-                pass
-        new_comments.append({
+    Looks through the newest 300 threads. A reply on a thread older than those is not found.
+    Errors are raised, so the caller can report them instead of showing "no comments".
+    """
+    found: Dict[str, Dict[str, Any]] = {}
+
+    def consider(cid: str, snip: Dict[str, Any], video_id: str, is_reply: bool) -> None:
+        if cid in seen_ids or cid in found:
+            return
+        if (snip.get("authorChannelId") or {}).get("value", "") == own_channel_id:
+            return
+        published = parse_iso_dt(snip.get("publishedAt", ""))
+        if not published or published < since:
+            return
+        found[cid] = {
             "id": cid,
-            "author": top.get("authorDisplayName", "Viewer"),
-            "text": (top.get("textDisplay") or "").strip(),
-            "published_at": published,
-            "likes": int(top.get("likeCount", 0)),
-        })
-    return new_comments, discovered_ids
+            "video_id": video_id,
+            "author": snip.get("authorDisplayName", "Viewer"),
+            "text": (snip.get("textDisplay") or "").strip(),
+            "published_at": snip.get("publishedAt", ""),
+            "likes": int(snip.get("likeCount", 0) or 0),
+            "is_reply": is_reply,
+        }
+
+    token = None
+    for _ in range(max_pages):
+        resp = yt.commentThreads().list(
+            part="snippet,replies", allThreadsRelatedToChannelId=own_channel_id,
+            order="time", maxResults=100, textFormat="plainText", pageToken=token,
+        ).execute()
+        for item in resp.get("items", []):
+            sn = item["snippet"]
+            vid = sn.get("videoId", "")
+            consider(item["id"], sn["topLevelComment"]["snippet"], vid, False)
+            replies = (item.get("replies") or {}).get("comments", [])
+            # YouTube only includes a few replies in the thread: load the rest when some are missing
+            if int(sn.get("totalReplyCount", 0) or 0) > len(replies):
+                replies, r_token = [], None
+                while True:
+                    r_resp = yt.comments().list(
+                        part="snippet", parentId=item["id"], maxResults=100,
+                        textFormat="plainText", pageToken=r_token,
+                    ).execute()
+                    replies.extend(r_resp.get("items", []))
+                    r_token = r_resp.get("nextPageToken")
+                    if not r_token:
+                        break
+            for rep in replies:
+                consider(rep["id"], rep["snippet"], vid, True)
+        token = resp.get("nextPageToken")
+        if not token:
+            break
+    return sorted(found.values(), key=lambda c: c["published_at"], reverse=True)
+
+
+def find_schedule_gaps(
+    scheduled: List[dt.datetime], published: List[dt.datetime], now: dt.datetime
+) -> List[Dict[str, Any]]:
+    """Stretches with no upload that are longer than this channel's usual rhythm."""
+    recent = sorted(published, reverse=True)[:11]
+    steps = sorted((a - b).total_seconds() / 3600.0 for a, b in zip(recent, recent[1:]))
+    usual = steps[len(steps) // 2] if steps else 24.0
+    limit_h = max(36.0, usual * 1.5)
+    gaps: List[Dict[str, Any]] = []
+    prev = recent[0] if recent else now
+    for nxt in sorted(scheduled):
+        hours = (nxt - prev).total_seconds() / 3600.0
+        if hours > limit_h:
+            gaps.append({"from": max(prev, now), "to": nxt, "days": round(hours / 24.0, 1)})
+        prev = nxt
+    return gaps
+
+
+def fetch_channel_totals(yta, days: int) -> Dict[str, Any]:
+    """Whole-channel numbers for the last `days` full days (not just the newest videos)."""
+    today = dt.datetime.now(dt.timezone.utc).date()
+    resp = yta.reports().query(
+        ids="channel==MINE",
+        startDate=(today - dt.timedelta(days=days)).isoformat(),
+        endDate=(today - dt.timedelta(days=1)).isoformat(),
+        metrics="views,estimatedMinutesWatched,subscribersGained,subscribersLost",
+    ).execute()
+    row = (resp.get("rows") or [[0, 0, 0, 0]])[0]
+    return {"views": int(row[0]), "watch_min": float(row[1]), "subs_net": int(row[2]) - int(row[3])}
 
 
 def fetch_channel_data(
-    label: str, env_var: str, limit: int, days: int, state: Dict[str, Any], is_first_run: bool
+    label: str, env_var: str, limit: int, days: int, state: Dict[str, Any]
 ) -> Dict[str, Any]:
     now_utc = dt.datetime.now(dt.timezone.utc)
     out: Dict[str, Any] = {
@@ -369,10 +422,15 @@ def fetch_channel_data(
         "status": "ok",
         "error": None,
         "subs": 0,
-        "queue": {"count": 0, "runway_days": 0.0, "next_npt": None, "last_npt": None},
+        "queue": {"count": 0, "runway_days": 0.0, "next_npt": None, "last_npt": None, "gaps": []},
+        "totals": None,
+        "life_views": None,
+        "life_views_delta": None,
+        "warnings": [],
+        "new_comments": [],
+        "comments_ok": False,
         "stalled_videos": [],
         "videos": [],
-        "all_seen_ids": [],
     }
     try:
         creds = load_credentials_from_env(env_var)
@@ -388,6 +446,15 @@ def fetch_channel_data(
         out["subs"] = int(ch["statistics"].get("subscriberCount", 0))
         uploads_id = ch["contentDetails"]["relatedPlaylists"]["uploads"]
 
+        out["life_views"] = int(ch["statistics"].get("viewCount", 0))
+        prev_channel = (state.get("channels") or {}).get(label) or {}
+        if prev_channel.get("life_views") is not None:
+            out["life_views_delta"] = out["life_views"] - prev_channel["life_views"]
+        try:
+            out["totals"] = fetch_channel_totals(yta, days)
+        except Exception as e:
+            out["warnings"].append(f"28-day numbers could not be read ({type(e).__name__})")
+
         # Pull up to 50 from uploads playlist AND 50 from search(forMine=True, order=date)
         # because YouTube's uploads playlist can omit or bury scheduled/private Shorts
         pl_items = yt.playlistItems().list(
@@ -401,12 +468,10 @@ def fetch_channel_data(
                 part="snippet", forMine=True, type="video", order="date", maxResults=50
             ).execute().get("items", [])
             search_ids = [i["id"]["videoId"] for i in s_items if (i.get("id") or {}).get("videoId")]
-        except Exception:
-            pass
+        except Exception as e:
+            out["warnings"].append(f"Schedule may be incomplete ({type(e).__name__})")
 
         all_video_ids = list(dict.fromkeys(pl_ids + search_ids))
-        if not all_video_ids:
-            return out
 
         vid_map: Dict[str, Any] = {}
         for i in range(0, len(all_video_ids), 50):
@@ -436,13 +501,34 @@ def fetch_channel_data(
 
         if scheduled_dts:
             scheduled_dts.sort()
+            pub_dts = [d for d in (parse_iso_dt(p) for p, _ in public_pairs) if d]
             runway_days = round((scheduled_dts[-1] - now_utc).total_seconds() / 86400.0, 1)
             out["queue"] = {
                 "count": len(scheduled_dts),
                 "runway_days": max(0.0, runway_days),
                 "next_npt": scheduled_dts[0].astimezone(NPT).strftime("%b %d, %H:%M"),
                 "last_npt": scheduled_dts[-1].astimezone(NPT).strftime("%b %d"),
+                "gaps": find_schedule_gaps(scheduled_dts, pub_dts, now_utc),
             }
+
+        # Comments: 72h overlap with the last good check, already-shown ids are skipped
+        checked = parse_iso_dt(prev_channel.get("comments_checked_at", "")) or now_utc
+        try:
+            out["new_comments"] = fetch_new_comments(
+                yt, ch_id, set(state.get("seen_comment_ids", [])), checked - dt.timedelta(hours=72)
+            )
+            out["comments_ok"] = True
+            missing = list(dict.fromkeys(
+                c["video_id"] for c in out["new_comments"] if c["video_id"] and c["video_id"] not in vid_map
+            ))
+            titles = {k: v["snippet"]["title"] for k, v in vid_map.items()}
+            for i in range(0, len(missing), 50):
+                for v in yt.videos().list(part="snippet", id=",".join(missing[i:i + 50])).execute().get("items", []):
+                    titles[v["id"]] = v["snippet"]["title"]
+            for c in out["new_comments"]:
+                c["video_title"] = titles.get(c["video_id"], "your channel")
+        except Exception as e:
+            out["warnings"].append(f"Comments could not be fully read ({type(e).__name__})")
 
         # Use top `limit` public videos for detailed cards, and up to 12 public videos for stalled radar
         report_ids = public_ids[:limit]
@@ -472,10 +558,9 @@ def fetch_channel_data(
                 rd = dict(zip(headers, row))
                 analytics_map[rd["video"]] = rd
         except Exception as e:
-            out["analytics_warning"] = str(e)
+            out["warnings"].append(f"Video stats could not be read ({type(e).__name__})")
 
         prev_videos = state.get("videos", {})
-        seen_ids = set(state.get("seen_comment_ids", []))
 
         # 2. 48h Stalled-Video Radar (public videos 48h..14d old with low views)
         for vid in radar_ids:
@@ -529,9 +614,6 @@ def fetch_channel_data(
                 retention = analyze_retention(yta, vid, start_date, end_date, dur_sec)
                 countries = fetch_top_countries(yta, vid, start_date, end_date)
 
-            new_cmts, disc_ids = fetch_new_comments(yt, vid, ch_id, seen_ids, is_first_run)
-            out["all_seen_ids"].extend(disc_ids)
-
             out["videos"].append({
                 "video_id": vid,
                 "url": f"https://www.youtube.com/watch?v={vid}",
@@ -552,12 +634,16 @@ def fetch_channel_data(
                 "subs_lost": int(arow.get("subscribersLost", 0)) if arow else None,
                 "retention": retention,
                 "countries": countries,
-                "new_comments": new_cmts,
             })
 
     except Exception as e:
         out["status"] = "error"
-        out["error"] = f"{type(e).__name__}: {e}"
+        login = type(e).__name__ == "RefreshError" or "Missing secret" in str(e)
+        out["login_problem"] = login
+        out["error"] = (
+            f"Login not working. Make a new token and update the GitHub secret {env_var}."
+            if login else f"{type(e).__name__}: {e}"
+        )
     return out
 
 
@@ -585,10 +671,13 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
 
     total_views = 0
     total_delta = 0
+    gap_count = 0
+    problems: List[str] = []
+    broken = [rep for rep in reports if rep["status"] != "ok"]
     total_watch = 0.0
     total_subs_net = 0
     low_queue_count = 0
-    all_new_comments: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    all_new_comments: List[Tuple[str, Dict[str, Any]]] = []
     trim_alerts: List[Tuple[str, Dict[str, Any]]] = []
     stalled_alerts: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -611,7 +700,16 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
 
     for rep in reports:
         if rep["status"] != "ok":
+            problems.append(f'{rep["channel"]}: {rep["error"]}')
             continue
+        problems.extend(f'{rep["channel"]}: {w}' for w in rep["warnings"])
+        if rep["totals"]:
+            total_views += rep["totals"]["views"]
+            total_watch += rep["totals"]["watch_min"]
+            total_subs_net += rep["totals"]["subs_net"]
+        total_delta += rep["life_views_delta"] or 0
+        gap_count += len(rep["queue"].get("gaps", []))
+        all_new_comments.extend((rep["channel"], c) for c in rep["new_comments"])
         q = rep.get("queue", {})
         if q.get("count", 0) == 0 or q.get("runway_days", 0.0) < LOW_RUNWAY_DAYS:
             low_queue_count += 1
@@ -619,15 +717,6 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             if sv.get("video_id") not in recently_repackaged_ids:
                 stalled_alerts.append((rep["channel"], sv))
         for v in rep["videos"]:
-            total_views += v["views"]
-            if v["views_delta"] is not None:
-                total_delta += v["views_delta"]
-            if v["watch_min"] is not None:
-                total_watch += v["watch_min"]
-            if v["subs_gained"] is not None:
-                total_subs_net += v["subs_gained"] - (v["subs_lost"] or 0)
-            for c in v["new_comments"]:
-                all_new_comments.append((rep["channel"], v, c))
             ret = v.get("retention")
             if ret and (ret.get("trim_zone") or (ret.get("worst_drop_pts", 0) >= 18)):
                 trim_alerts.append((rep["channel"], v))
@@ -636,19 +725,35 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     stalled_alerts.sort(key=lambda pair: pair[1]["views"])
     for ch_name, sv in stalled_alerts[:6]:
         sv["suggested_titles"] = suggest_stalled_titles(ch_name, sv["title"], sv.get("description", ""))
+        if not sv["suggested_titles"]:
+            break  # AI is unavailable right now: send the report without title ideas
 
     delta_badge = f" ({fmt_delta(total_delta)})" if total_delta else ""
     cmt_count = len(all_new_comments)
+    all_new_comments.sort(key=lambda pair: pair[1]["published_at"], reverse=True)
     alert_parts = []
+    for rep in broken:
+        alert_parts.append(f'🔴 {rep["channel"]} {"login" if rep.get("login_problem") else "check"} failed')
+    if gap_count:
+        alert_parts.append(f"📅 {gap_count} schedule gap{'s' if gap_count > 1 else ''}")
     if low_queue_count:
         alert_parts.append(f"⚠️ {low_queue_count} low queue")
     if stalled_alerts:
         alert_parts.append(f"🚨 {len(stalled_alerts)} stalled")
-    alert_suffix = f" • {' • '.join(alert_parts)}" if alert_parts else ""
+    alert_prefix = f"{' • '.join(alert_parts)} • " if alert_parts else ""
     subject = (
-        f"📊 YouTube Daily Report ({now_npt.strftime('%b %d')}) • "
-        f"{total_views:,}v{delta_badge} • {cmt_count} new cmt{alert_suffix}"
+        f"📊 YouTube {now_npt.strftime('%b %d')} • {alert_prefix}"
+        f"{total_views:,}v in {days}d{delta_badge} • {cmt_count} new cmt"
     )
+
+    problems_html = ""
+    if problems:
+        problems_html = (
+            '<div class="card-pad" style="background:#fef2f2;border:2px solid #dc2626;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
+            '<div style="font-size:13px;font-weight:800;color:#b91c1c;margin-bottom:6px;">🔴 Needs fixing (some numbers below are missing)</div>'
+            + "".join(f'<div style="font-size:13px;color:#334155;margin:4px 0;">{html.escape(p)}</div>' for p in problems)
+            + '</div>'
+        )
 
     # 1. Queue Runway strip (4-col on desktop, 2x2 grid on mobile)
     queue_cards = []
@@ -665,6 +770,16 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
         else:
             bg, border, badge_col, status_txt = "#f0fdf4", "#bbf7d0", "#15803d", f"{r_days:.1f}d runway"
         sub_line = f'Until {q["last_npt"]}' if q.get("last_npt") else "0 scheduled"
+        gaps = q.get("gaps", [])
+        gap_line = ""
+        if gaps:
+            if r_days >= 2.0:
+                bg, border, badge_col = "#fffbeb", "#fde68a", "#b45309"
+            gap_line = "".join(
+                f'<div style="font-size:10px;font-weight:700;color:#b91c1c;margin-top:3px;">Gap: '
+                f'{g["from"].astimezone(NPT).strftime("%b %d %H:%M")} to {g["to"].astimezone(NPT).strftime("%b %d %H:%M")}</div>'
+                for g in gaps[:3]
+            )
         queue_cards.append(
             f'<td class="grid-2-mobile" style="width:25%;padding:4px;vertical-align:top;">'
             f'<div style="background:{bg};border:1px solid {border};border-radius:10px;padding:10px 8px;text-align:center;">'
@@ -672,6 +787,7 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
             f'<div style="font-size:16px;font-weight:800;color:{badge_col};margin-top:4px;line-height:1.2;">{cnt} queued</div>'
             f'<div style="font-size:10px;font-weight:700;color:{badge_col};margin-top:3px;letter-spacing:0.02em;">{status_txt}</div>'
             f'<div style="font-size:10px;color:#64748b;margin-top:2px;">{html.escape(sub_line)}</div>'
+            f'{gap_line}'
             f'</div></td>'
         )
     queue_html = (
@@ -872,25 +988,28 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
     else:
         stalled_html = (
             '<div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:13px;color:#15803d;">'
-            '✅ <b>No stalled videos</b> in the 48h–14d window across all 4 channels.</div>'
+            '✅ <b>No stalled videos</b> in the 48h–14d window across the channels checked.</div>'
         )
 
     # 3. New Viewer Comments
     if all_new_comments:
         rows = [
             f'<tr><td style="padding:11px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;line-height:1.45;">'
-            f'<div style="color:#0f172a;"><b>{html.escape(c["author"])}</b> '
+            f'<div style="color:#0f172a;"><b>{html.escape(c["author"])}</b>{" replied" if c["is_reply"] else ""} '
             f'<span style="color:#64748b;font-size:11px;">on {html.escape(ch_name)} &bull; '
-            f'<a href="{v["url"]}" style="color:#2563eb;text-decoration:none;">{html.escape(v["title"][:45])}</a></span></div>'
+            f'<a href="https://www.youtube.com/watch?v={c["video_id"]}&amp;lc={c["id"]}" style="color:#2563eb;text-decoration:none;">{html.escape(c.get("video_title", "your channel")[:45])}</a></span></div>'
             f'<div style="margin-top:4px;color:#334155;">{html.escape(c["text"])}</div>'
             f'</td></tr>'
-            for ch_name, v, c in all_new_comments[:12]
+            for ch_name, c in all_new_comments[:MAX_COMMENTS_SHOWN]
         ]
         comments_html = (
             '<div class="card-pad" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:14px 16px;margin-bottom:16px;">'
             f'<div style="font-size:13px;font-weight:800;color:#1d4ed8;margin-bottom:8px;">💬 New Viewer Comments ({cmt_count})</div>'
             '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;">'
-            + "".join(rows) + '</table></div>'
+            + "".join(rows) + '</table>'
+            + (f'<div style="font-size:12px;color:#475569;margin-top:8px;">{cmt_count - MAX_COMMENTS_SHOWN} more will come in the next report.</div>'
+               if cmt_count > MAX_COMMENTS_SHOWN else "")
+            + '</div>'
         )
     else:
         comments_html = (
@@ -1007,19 +1126,20 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
                 + kpi_row + ret_block + country_block + '</div>'
             )
 
+        views_note = f' &bull; {rep["totals"]["views"]:,} views in {days}d' if rep["totals"] else ""
         channel_blocks.append(
             '<div class="card-pad" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:16px 18px;margin-bottom:18px;">'
             '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:6px;"><tr>'
             f'<td style="text-align:left;vertical-align:baseline;"><div style="font-size:16px;font-weight:800;color:#0f172a;">{html.escape(rep["channel"])}</div></td>'
-            f'<td style="text-align:right;vertical-align:baseline;white-space:nowrap;"><div style="font-size:12px;font-weight:600;color:#64748b;">{rep["subs"]:,} subscribers</div></td>'
+            f'<td style="text-align:right;vertical-align:baseline;white-space:nowrap;"><div style="font-size:12px;font-weight:600;color:#64748b;">{rep["subs"]:,} subscribers{views_note}</div></td>'
             '</tr></table>'
             + "".join(video_cards) + '</div>'
         )
 
     hero_kpis = [
-        ("TOTAL VIEWS", f'{total_views:,}{f" <span style=font-size:11px;color:#4ade80;>{fmt_delta(total_delta)}</span>" if total_delta else ""}', "#ffffff"),
-        ("WATCH TIME", f"{total_watch:.1f}m", "#ffffff"),
-        ("NET SUBS", f"{total_subs_net:+d}", "#ffffff"),
+        (f"VIEWS, {days} DAYS", f'{total_views:,}{f" <span style=font-size:11px;color:#4ade80;>{fmt_delta(total_delta)}</span>" if total_delta else ""}', "#ffffff"),
+        (f"WATCH TIME, {days} DAYS", f"{total_watch / 60:,.1f}h", "#ffffff"),
+        (f"NET SUBS, {days} DAYS", f"{total_subs_net:+d}", "#ffffff"),
         ("NEW COMMENTS", str(cmt_count), "#93c5fd" if cmt_count else "#e2e8f0"),
     ]
     hero_kpi_cells = "".join(
@@ -1059,12 +1179,13 @@ def build_html_report(reports: List[Dict[str, Any]], days: int) -> Tuple[str, st
   <div style="max-width:740px;margin:0 auto;">
     <div class="hero-pad" style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);background-color:#0f172a;color:#ffffff;border-radius:14px;padding:22px 20px;margin-bottom:16px;">
       <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">Daily YouTube Performance Brief</div>
-      <div style="font-size:22px;font-weight:800;margin-top:3px;line-height:1.2;">All 4 Active Channels</div>
-      <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">{date_label} &bull; Last {days} days</div>
+      <div style="font-size:22px;font-weight:800;margin-top:3px;line-height:1.2;">{"All " + str(len(reports)) + " channels" if not broken else f"{len(reports) - len(broken)} of {len(reports)} channels"}</div>
+      <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">{date_label} &bull; Whole-channel numbers. Green = new views since the last report</div>
       <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-top:12px;"><tr>
         {hero_kpi_cells}
       </tr></table>
     </div>
+    {problems_html}
     {queue_html}
     {repackaged_html}
     {lift_html}
@@ -1102,6 +1223,26 @@ def send_email(subject: str, html_body: str) -> None:
     print(f"[EMAIL SENT] Delivered report to {to_email}")
 
 
+def update_state(state: Dict[str, Any], reports: List[Dict[str, Any]]) -> None:
+    """Remember what was shown. Broken channels keep their old values."""
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    shown: List[Dict[str, Any]] = []
+    for rep in reports:
+        if rep["status"] != "ok":
+            continue
+        shown.extend(rep["new_comments"])
+        ch_state = state.setdefault("channels", {}).setdefault(rep["channel"], {})
+        ch_state["life_views"] = rep["life_views"]
+        if rep["comments_ok"]:
+            ch_state["comments_checked_at"] = now_iso
+        for v in rep["videos"]:
+            state.setdefault("videos", {})[v["video_id"]] = {
+                "views": v["views"], "likes": v["likes"], "comments": v["comments"]
+            }
+    shown.sort(key=lambda c: c["published_at"], reverse=True)
+    state.setdefault("seen_comment_ids", []).extend(c["id"] for c in reversed(shown[:MAX_COMMENTS_SHOWN]))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Daily YouTube Analytics HTML report + emailer.")
     parser.add_argument("--limit", type=int, default=5)
@@ -1110,10 +1251,9 @@ def main() -> None:
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
-    is_first_run = state.get("last_run") is None
 
     reports = [
-        fetch_channel_data(label, env_var, limit=args.limit, days=args.days, state=state, is_first_run=is_first_run)
+        fetch_channel_data(label, env_var, limit=args.limit, days=args.days, state=state)
         for label, env_var in CHANNELS
     ]
 
@@ -1121,18 +1261,10 @@ def main() -> None:
     HTML_OUT_PATH.write_text(html_doc, encoding="utf-8")
     print(f"[HTML SAVED] {HTML_OUT_PATH}")
 
-    prev_videos = state.setdefault("videos", {})
-    seen_set = set(state.get("seen_comment_ids", []))
-    for rep in reports:
-        if rep["status"] != "ok":
-            continue
-        seen_set.update(rep.get("all_seen_ids", []))
-        for v in rep["videos"]:
-            prev_videos[v["video_id"]] = {"views": v["views"], "likes": v["likes"], "comments": v["comments"]}
-    state["seen_comment_ids"] = list(seen_set)
-    save_state(state)
-
+    # Email first. If sending fails, nothing is marked as seen and the next run shows it again.
     send_email(subject, html_doc)
+    update_state(state, reports)
+    save_state(state)
 
 
 if __name__ == "__main__":
