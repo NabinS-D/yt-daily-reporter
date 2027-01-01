@@ -13,10 +13,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -24,7 +24,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Restore previous run state (deltas & seen comments)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: state/yt_daily_report_state.json
           key: yt-report-state-${{ github.run_id }}-${{ github.run_attempt }}
@@ -59,8 +59,6 @@ jobs:
           YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
           YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
           YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
@@ -68,7 +66,7 @@ jobs:
 
       - name: Save updated state for tomorrow
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: state/yt_daily_report_state.json
           key: yt-report-state-${{ github.run_id }}-${{ github.run_attempt }}

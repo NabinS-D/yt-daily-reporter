@@ -3,12 +3,12 @@
 Runs daily at **9:15 AM NPT (`03:30 UTC`)** (started by cron-job.org) via GitHub Actions and emails a visual HTML report to the configured recipient.
 
 ## What It Includes
-- Whole-channel views, watch time and net subscribers for 28 days, plus new views since the last report
-- Upload queue per channel, including gaps in the schedule
-- Broken channel logins, in the subject line and at the top
-- Per-video 10-bucket retention bar chart + steepest drop-off timestamp + low-retention trim zone
-- Top 5 audience countries with flags & `%` share
-- New viewer comments and replies on any video (replies: newest 300 threads per channel)
+- **Do this today:** at most 3 tasks (broken login, channel running out of videos, schedule gap, follow-up to a winner, unanswered comments)
+- **Winners:** new videos with 2x or more of their own channel's normal views, and older videos picking up again
+- **New comments and replies** on any video (replies: newest 300 threads per channel), marked answered or not
+- **One line per video:** the newest 5 per channel with views, new views and how they compare to normal
+
+"Normal" is the middle view count of the channel's other Shorts (or long videos) that are 3 to 90 days old.
 
 The daily report never changes a video. Title, description and tag changes only happen in the manual
 "Auto-Repackage" workflow, which is a preview unless you untick "Dry run".
